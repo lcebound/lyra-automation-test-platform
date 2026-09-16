@@ -25,6 +25,7 @@
           <button class="nav-item" type="button" data-view-target="recorder"><span class="nav-icon">●</span><span>操作录制</span></button>
           <button class="nav-item" type="button" data-view-target="test-design"><span class="nav-icon">◇</span><span>测试设计</span></button>
           <button class="nav-item" type="button" data-view-target="agent"><span class="nav-icon">✦</span><span>快速生成</span></button>
+          <button class="nav-item" type="button" data-view-target="investigations"><span class="nav-icon">◎</span><span>Agent 调查</span></button>
           <p class="nav-group-label">工程与质量</p>
           <button class="nav-item" type="button" data-view-target="ci"><span class="nav-icon">↗</span><span>持续集成</span></button>
           <button class="nav-item" type="button" data-view-target="performance"><span class="nav-icon">⌁</span><span>性能诊断</span></button>
@@ -482,6 +483,14 @@
           </section>
         </section>
 
+        <section class="view investigation-view" data-view="investigations">
+          <section class="summary-grid four-columns"><article class="summary-card accent-blue"><span>调查总数</span><strong id="investigationTotalCount">0</strong><small>只读报告投影</small></article><article class="summary-card accent-teal"><span>调查中</span><strong id="investigationActiveCount">0</strong><small>含等待复测与输入</small></article><article class="summary-card accent-green"><span>已完成</span><strong id="investigationCompletedCount">0</strong><small>不等于问题已修复</small></article><article class="summary-card accent-gray"><span>证据不足</span><strong id="investigationInconclusiveCount">0</strong><small>保留未解问题</small></article></section>
+          <section class="investigation-layout">
+            <section class="panel investigation-list-panel"><div class="panel-head"><div><p class="section-kicker">AGENT INVESTIGATIONS</p><h2>调查记录</h2><p>平台失败事件与 Agent 补证复测统一关联到同一调查。</p></div><span class="soft-label">最新 revision</span></div><div id="investigationList" class="investigation-list"><div class="empty-state"><strong>暂无调查</strong><span>自动触发默认处于 shadow 模式。</span></div></div></section>
+            <section class="panel investigation-detail-panel"><div class="panel-head"><div><p class="section-kicker">READ-ONLY REPORT</p><h2>调查报告</h2><p>原始测试结果不会被 Agent 结论覆盖。</p></div><span id="investigationDetailState" class="soft-label">请选择调查</span></div><div id="investigationDetail" class="investigation-detail"><div class="empty-state"><strong>请选择一条调查</strong><span>查看证据声明、限制、建议和修复验证状态。</span></div></div></section>
+          </section>
+        </section>
+
         <section class="view" data-view="execution">
           <section class="summary-grid four-columns"><article class="summary-card accent-blue"><span>测试任务</span><strong id="executionTotalCount">0</strong><small>最近 50 条</small></article><article class="summary-card accent-gray"><span>等待中</span><strong id="executionQueuedCount">0</strong><small>尚未领取</small></article><article class="summary-card accent-teal"><span>运行中</span><strong id="executionRunningCount">0</strong><small>Worker 正在执行</small></article><article class="summary-card accent-green"><span>资源占用</span><strong id="executionLeaseCount">0</strong><small>设备与端类型锁</small></article></section>
           <section class="execution-workspace">
@@ -493,6 +502,6 @@
       </main>
     </div>
     <script src="./api-client.js?v=20260821-test-knowledge-v2"></script>
-    <script src="./app.js?v=20260909-load-bot-v1"></script>
+    <script src="./app.js?v=20260916-agent-investigations-v1"></script>
   </body>
 </html>

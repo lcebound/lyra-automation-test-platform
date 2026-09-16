@@ -22,6 +22,13 @@ const els = {
   executionLeaseCount: document.querySelector("#executionLeaseCount"),
   executionRunDetail: document.querySelector("#executionRunDetail"),
   executionDetailState: document.querySelector("#executionDetailState"),
+  investigationTotalCount: document.querySelector("#investigationTotalCount"),
+  investigationActiveCount: document.querySelector("#investigationActiveCount"),
+  investigationCompletedCount: document.querySelector("#investigationCompletedCount"),
+  investigationInconclusiveCount: document.querySelector("#investigationInconclusiveCount"),
+  investigationList: document.querySelector("#investigationList"),
+  investigationDetail: document.querySelector("#investigationDetail"),
+  investigationDetailState: document.querySelector("#investigationDetailState"),
   form: document.querySelector("#runForm"),
   deviceIdInput: document.querySelector("#deviceIdInput"),
   runPlatformInput: document.querySelector("#runPlatformInput"),
@@ -251,6 +258,7 @@ const viewMeta = {
   recorder: ["操作录制", "录制 Windows Lyra 游戏动作，编辑时间轴并预检跨端回放。"],
   "test-design": ["测试设计", "将完整需求拆成 BLOCK、LU/ILU 和可追溯用例，再选择自动化落地路径。"],
   agent: ["用例生成", "通过人工审核的测试规格和代码补丁生成可靠 CQTest。"],
+  investigations: ["Agent 调查", "查看异常调查、补证复测、证据声明、限制和只读报告投影。"],
   cases: ["用例执行", "筛选并运行 CQTest、自动化测试和录制回放，快速查看本次执行摘要。"],
   "load-testing": ["服务器压测", "用 BotClient 代理玩家，执行阶梯加压并评估服务端安全容量。"],
   chaos: ["混沌测试", "生成客户端—服务端网络用例，执行故障注入、自动恢复和业务断言。"],
@@ -278,6 +286,8 @@ let latestRunBatches = [];
 let draggedBatchCaseId = "";
 let latestCaseRuns = [];
 let latestExecutionJobs = [];
+let latestInvestigations = [];
+let activeInvestigationId = "";
 let activeCaseRunId = sessionStorage.getItem("lyra.currentCaseRunId") || "";
 let activeExecutionRunId = "";
 let caseCategories = [];
@@ -1012,6 +1022,89 @@ function escapeHtml(value) {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
+}
+
+function investigationStatusText(status) {
+  return {
+    pending_delivery: "待投递",
+    accepted: "已受理",
+    investigating: "调查中",
+    waiting_retest: "等待复测",
+    waiting_input: "需要输入",
+    completed: "已完成",
+    evidence_insufficient: "证据不足",
+    system_error: "系统失败",
+    canceling: "取消中",
+    canceled: "已取消",
+  }[status] || status || "未知";
+}
+
+function renderInvestigations(items) {
+  latestInvestigations = Array.isArray(items) ? items : [];
+  const activeStatuses = new Set(["pending_delivery", "accepted", "investigating", "waiting_retest", "waiting_input", "canceling"]);
+  if (els.investigationTotalCount) els.investigationTotalCount.textContent = latestInvestigations.length;
+  if (els.investigationActiveCount) {
+    els.investigationActiveCount.textContent = latestInvestigations.filter((item) => activeStatuses.has(item.status)).length;
+  }
+  if (els.investigationCompletedCount) {
+    els.investigationCompletedCount.textContent = latestInvestigations.filter((item) => item.status === "completed").length;
+  }
+  if (els.investigationInconclusiveCount) {
+    els.investigationInconclusiveCount.textContent = latestInvestigations.filter(
+      (item) => item.status === "evidence_insufficient" || item.resolution === "inconclusive",
+    ).length;
+  }
+  if (!els.investigationList) return;
+  if (!latestInvestigations.length) {
+    activeInvestigationId = "";
+    els.investigationList.innerHTML = '<div class="empty-state"><strong>暂无调查</strong><span>自动触发默认处于 shadow 模式；开启后失败事件会出现在这里。</span></div>';
+    renderInvestigationDetail(null);
+    return;
+  }
+  if (!latestInvestigations.some((item) => item.investigation_id === activeInvestigationId)) {
+    activeInvestigationId = latestInvestigations[0].investigation_id;
+  }
+  els.investigationList.innerHTML = latestInvestigations.map((item) => `
+    <button class="investigation-list-item ${item.investigation_id === activeInvestigationId ? "active" : ""}" type="button" data-investigation-id="${escapeHtml(item.investigation_id)}">
+      <span><strong>${escapeHtml(item.summary || "暂无摘要")}</strong><small>${escapeHtml(item.investigation_id)} · revision ${escapeHtml(item.revision)}</small></span>
+      <em class="status ${statusClass(item.status)}">${escapeHtml(investigationStatusText(item.status))}</em>
+    </button>
+  `).join("");
+  renderInvestigationDetail(latestInvestigations.find((item) => item.investigation_id === activeInvestigationId));
+}
+
+function renderInvestigationDetail(item) {
+  if (!els.investigationDetail || !els.investigationDetailState) return;
+  if (!item) {
+    els.investigationDetailState.textContent = "请选择调查";
+    els.investigationDetail.innerHTML = '<div class="empty-state"><strong>请选择一条调查</strong><span>查看证据声明、限制、建议和修复验证状态。</span></div>';
+    return;
+  }
+  const report = item.report || {};
+  const claims = Array.isArray(report.claims) ? report.claims : [];
+  const recommendations = Array.isArray(report.recommended_actions) ? report.recommended_actions : [];
+  const unresolved = Array.isArray(report.unresolved_questions) ? report.unresolved_questions : [];
+  const verification = report.verification || {};
+  els.investigationDetailState.textContent = `${investigationStatusText(item.status)} · r${item.revision}`;
+  els.investigationDetail.innerHTML = `
+    <section class="investigation-report-hero">
+      <div><span>Resolution</span><strong>${escapeHtml(item.resolution || "未定")}</strong></div>
+      <div><span>结论等级</span><strong>${escapeHtml(report.conclusion_level || "未提供")}</strong></div>
+      <div><span>关联运行</span><strong>${escapeHtml((item.run_refs || []).length)}</strong></div>
+    </section>
+    <section class="investigation-report-section"><h3>报告摘要</h3><p>${escapeHtml(item.summary || "暂无摘要")}</p></section>
+    <section class="investigation-verification">
+      <div class="${verification.reproduced ? "verified" : "neutral"}"><span>是否复现</span><strong>${verification.reproduced === true ? "已复现" : verification.reproduced === false ? "未复现" : "未验证"}</strong></div>
+      <div class="${verification.fix_applied ? "verified" : "neutral"}"><span>是否修复</span><strong>${verification.fix_applied ? "已应用修复" : "未应用修复"}</strong></div>
+      <div class="${verification.fix_verified ? "verified" : "neutral"}"><span>修复验证</span><strong>${verification.fix_verified ? "已验证" : "未验证"}</strong></div>
+    </section>
+    <section class="investigation-report-section"><h3>证据关联声明</h3>${claims.length ? `<ul>${claims.map((claim) => `<li><strong>${escapeHtml(claim.text)}</strong><small>证据：${escapeHtml((claim.evidence_ids || []).join(", ") || "未关联")}</small>${(claim.limitations || []).length ? `<small>限制：${escapeHtml(claim.limitations.join("；"))}</small>` : ""}</li>`).join("")}</ul>` : '<p class="step">当前 revision 没有结构化声明。</p>'}</section>
+    <section class="investigation-report-grid">
+      <div><h3>建议（未执行）</h3>${recommendations.length ? `<ul>${recommendations.map((value) => `<li>${escapeHtml(value)}</li>`).join("")}</ul>` : '<p class="step">无</p>'}</div>
+      <div><h3>未解问题</h3>${unresolved.length ? `<ul>${unresolved.map((value) => `<li>${escapeHtml(value)}</li>`).join("")}</ul>` : '<p class="step">无</p>'}</div>
+    </section>
+    <footer class="investigation-report-footer"><span>Root event: ${escapeHtml(item.root_event_id)}</span><span>Report hash: ${escapeHtml(item.report_hash || "-")}</span></footer>
+  `;
 }
 
 function diagnosisStatusText(status) {
@@ -4719,6 +4812,7 @@ async function refresh() {
     chaosExperiments,
     chaosRuns,
     loadTestRuns,
+    investigations,
   ] =
     await Promise.all([
       getJson("/api/devices"),
@@ -4747,6 +4841,7 @@ async function refresh() {
       getJson("/api/chaos/experiments"),
       getJson(`/api/chaos/runs${els.chaosRunStatusFilter?.value ? `?status=${encodeURIComponent(els.chaosRunStatusFilter.value)}` : ""}`),
       getJson("/api/load-testing/runs"),
+      getJson("/api/agent-investigations?project_id=default&limit=50"),
     ]);
 
   renderDevices(devices);
@@ -4759,6 +4854,7 @@ async function refresh() {
   renderChaosExperiments(chaosExperiments);
   renderChaosRuns(chaosRuns);
   renderLoadTestRuns(loadTestRuns);
+  renderInvestigations(investigations.items || []);
   renderMaps(maps, project.default_map);
   renderSuites(nextSuites);
   renderTargets(nextTargets);
@@ -4831,6 +4927,13 @@ els.navItems.forEach((item) => {
     switchView(viewName);
     window.history.replaceState(null, "", `#${viewName}`);
   });
+});
+
+els.investigationList?.addEventListener("click", (event) => {
+  const button = event.target.closest("[data-investigation-id]");
+  if (!button) return;
+  activeInvestigationId = button.dataset.investigationId;
+  renderInvestigations(latestInvestigations);
 });
 
 window.addEventListener("hashchange", () => {

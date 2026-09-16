@@ -568,6 +568,26 @@ app.add_exception_handler(IntegrationError, integration_exception_response)
 app.add_exception_handler(IntegrationAuthError, integration_auth_exception_response)
 
 
+@app.get("/api/agent-investigations")
+def list_agent_investigations(
+    project_id: str = Query(default="default", min_length=1, max_length=128),
+    limit: int = Query(default=50, ge=1, le=100),
+):
+    """Read-only projection for the operator UI; normal platform auth applies."""
+    return {"items": integration_reports.list(project_id, limit=limit)}
+
+
+@app.get("/api/agent-investigations/{investigation_id}")
+def get_agent_investigation(
+    investigation_id: str,
+    project_id: str = Query(default="default", min_length=1, max_length=128),
+):
+    value = integration_reports.get(investigation_id, project_id)
+    if value is None:
+        raise HTTPException(status_code=404, detail="Agent investigation not found")
+    return value
+
+
 @app.post("/api/perf/batch", status_code=202)
 def ingest_performance_batch(payload: PerfBatch):
     return performance_ingest_store.ingest(payload)

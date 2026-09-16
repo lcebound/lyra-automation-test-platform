@@ -65,6 +65,14 @@ class MainApiTests(unittest.TestCase):
         self.assertIn("/api/integrations/v1/capabilities", paths)
         self.assertIn("/api/integrations/v1/runs", paths)
         self.assertIn("/api/integrations/v1/runs/{external_run_id}/evidence", paths)
+        self.assertIn("/api/integrations/v1/investigations", paths)
+        self.assertIn("/api/agent-investigations", paths)
+        self.assertIn("/api/agent-investigations/{investigation_id}", paths)
+
+    def test_agent_investigation_projection_is_available_to_operator_ui(self) -> None:
+        response = self.client.get("/api/agent-investigations", params={"project_id": "default"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn("items", response.json())
 
     def test_game_test_integration_submit_replay_lookup_and_cancel(self) -> None:
         capabilities = self.client.get(

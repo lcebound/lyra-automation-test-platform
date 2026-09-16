@@ -40,6 +40,7 @@ jobs:
       - run: python -m compileall -q backend/app
       - run: node --check frontend/app.js
       - run: node --test frontend/tests/chaos-report.test.cjs
+      - run: node --test frontend/tests/investigation-report.test.cjs
       - run: python -m coverage run -m unittest discover -s backend/tests -p "test_*.py"
         env:
           PYTHONPATH: backend
