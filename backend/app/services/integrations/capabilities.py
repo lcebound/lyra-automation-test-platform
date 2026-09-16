@@ -16,11 +16,16 @@ class IntegrationCapabilities:
         nodes: ExecutionNodeRegistry,
         *,
         provider_id: str,
+        ci: Any | None = None,
     ) -> None:
         self.catalog = catalog
         self.automation = automation
         self.nodes = nodes
         self.provider_id = provider_id
+        self.ci = ci
+
+    def bind_ci(self, ci: Any) -> None:
+        self.ci = ci
 
     def list_capabilities(self, project_id: str) -> dict[str, Any]:
         target_kinds = sorted(
@@ -110,6 +115,33 @@ class IntegrationCapabilities:
                     "input_schema_ref": "contract://v1/RunSubmit.parameters",
                 }
             )
+        for suite in self.automation.list_suites():
+            searchable = " ".join([suite.get("id", ""), suite.get("name", ""), suite.get("description", "")])
+            if target_kind and target_kind not in {"android", "windows_client", "windows_server"}:
+                continue
+            if needle and needle not in searchable.lower():
+                continue
+            entries.append({
+                "test_ref": {"test_id": f"suite:{suite['id']}", "version": None},
+                "name": suite["name"], "description": suite.get("description", ""),
+                "kind": "suite", "status": "ready",
+                "target_kinds": ["android", "windows_client", "windows_server"],
+                "tags": ["unreal", str(suite.get("kind", "automation"))],
+                "input_schema_ref": "contract://v1/RunSubmit.parameters",
+            })
+        if self.ci is not None:
+            for plan in self.ci.list_test_plans():
+                searchable = " ".join([plan.get("id", ""), plan.get("name", ""), plan.get("description", "")])
+                if needle and needle not in searchable.lower():
+                    continue
+                entries.append({
+                    "test_ref": {"test_id": f"pipeline:{plan['id']}", "version": plan.get("updated_at")},
+                    "name": plan["name"], "description": plan.get("description", ""),
+                    "kind": "pipeline", "status": "ready",
+                    "target_kinds": ["android", "windows_client", "windows_server"],
+                    "tags": ["ci", "test-plan"],
+                    "input_schema_ref": "contract://v1/RunSubmit.parameters",
+                })
         start = (page - 1) * page_size
         return {
             "items": entries[start : start + page_size],

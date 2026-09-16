@@ -100,6 +100,16 @@ jobs:
 
   agent-service:
     runs-on: ubuntu-latest
+    services:
+      rabbitmq:
+        image: rabbitmq:3.13-management
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd="rabbitmq-diagnostics -q ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -112,3 +122,17 @@ jobs:
       - run: python -m pytest game-test-agent/tests -q
         env:
           PYTHONPATH: game-test-agent/src
+      - run: python game-test-agent/evals/run_offline.py
+        env:
+          PYTHONPATH: game-test-agent/src
+      - name: Temporal workflow execution and replay
+        run: python -m pytest game-test-agent/tests/test_temporal_replay.py -q
+        env:
+          PYTHONPATH: game-test-agent/src
+          RUN_TEMPORAL_E2E: "true"
+      - name: RabbitMQ intake and dead-letter integration
+        run: python -m pytest game-test-agent/tests/test_rabbit_e2e.py -q
+        env:
+          PYTHONPATH: game-test-agent/src
+          RUN_RABBIT_E2E: "true"
+          AGENT_RABBITMQ_URL: amqp://guest:guest@127.0.0.1:5672/%2F

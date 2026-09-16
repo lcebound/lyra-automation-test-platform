@@ -72,7 +72,14 @@ def create_app(store: AgentStore | None = None) -> FastAPI:
 
     @app.get("/v1/investigations/{investigation_id}")
     def get(investigation=Depends(scoped)) -> dict:
-        return investigation
+        return {
+            **investigation,
+            "budget_summary": store.budget_summary(investigation["id"]),
+            "plans": store.ledger("investigation_plans", investigation["id"]),
+            "facts": store.ledger("facts", investigation["id"]),
+            "hypotheses": store.ledger("hypotheses", investigation["id"]),
+            "evidence": store.ledger("evidence_records", investigation["id"]),
+        }
 
     @app.post("/v1/investigations/{investigation_id}/inputs", status_code=202)
     def add_input(request: InvestigationInput, investigation=Depends(scoped)) -> dict:
@@ -106,8 +113,19 @@ def create_app(store: AgentStore | None = None) -> FastAPI:
         return store.create(create_request, idempotency_key, supersedes_id=investigation["id"])
 
     @app.get("/v1/capabilities")
-    def capabilities() -> dict:
-        return {"items": [], "writes_enabled": False, "reason": "Provider capabilities are discovered per investigation"}
+    def capabilities(
+        x_tenant_id: str = Header(default="default"),
+        x_project_id: str = Header(default="default"),
+    ) -> dict:
+        permitted_project(x_project_id)
+        snapshots = store.capability_snapshots(x_tenant_id, x_project_id)
+        return {
+            "items": snapshots,
+            "writes_enabled": any(
+                item.get("body", {}).get("capabilities") for item in snapshots
+            ),
+            "reason": None if snapshots else "No provider capability snapshot has been discovered yet",
+        }
 
     return app
 

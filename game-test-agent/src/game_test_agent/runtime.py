@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from typing import Protocol
 
 from game_test_agent.reasoning import deterministic_report
@@ -54,30 +55,31 @@ class TemporalWorkflowBackend:
 
 
 class Dispatcher:
-    def __init__(self, store: AgentStore, backend: WorkflowBackend) -> None:
+    def __init__(self, store: AgentStore, backend: WorkflowBackend, worker_id: str | None = None) -> None:
         self.store = store
         self.backend = backend
+        self.worker_id = worker_id or f"dispatcher-{uuid.uuid4()}"
 
     async def dispatch_once(self) -> bool:
-        start = self.store.pending_start()
+        start = self.store.claim_start(self.worker_id)
         if start:
             try:
                 await self.backend.start(start["workflow_id"], start["investigation_id"])
-                self.store.mark_start(start["id"], started=True)
+                self.store.mark_start(start["id"], started=True, worker_id=self.worker_id)
             except Exception as exc:
-                self.store.mark_start(start["id"], started=False, error=str(exc))
+                self.store.mark_start(start["id"], started=False, error=str(exc), worker_id=self.worker_id)
                 raise
             return True
-        command = self.store.pending_command()
+        command = self.store.claim_command(self.worker_id)
         if command:
             investigation = self.store.get(command["investigation_id"])
             try:
                 await self.backend.signal(investigation["workflow_id"], command["kind"], {
                     "command_id": command["command_id"], **command["payload"],
                 })
-                self.store.mark_command(command["id"], sent=True)
+                self.store.mark_command(command["id"], sent=True, worker_id=self.worker_id)
             except Exception as exc:
-                self.store.mark_command(command["id"], sent=False, error=str(exc))
+                self.store.mark_command(command["id"], sent=False, error=str(exc), worker_id=self.worker_id)
                 raise
             return True
         return False

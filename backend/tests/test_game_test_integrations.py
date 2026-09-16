@@ -187,6 +187,63 @@ class GameTestIntegrationTests(unittest.TestCase):
         self.assertEqual(quota_error.exception.code, "RATE_LIMITED")
         self.assertTrue(quota_error.exception.retryable)
 
+    def test_suite_and_pipeline_use_durable_delegated_submission(self) -> None:
+        class Automation:
+            def __init__(self):
+                self.runs = {}
+
+            def list_suites(self):
+                return [{"id": "smoke", "name": "Smoke"}]
+
+            def create_run(self, payload, background=True, run_id=None):
+                run = {
+                    "id": run_id or "auto-1", "status": "queued", "device_id": payload.device_id,
+                    "target_platform": payload.target_id, "execution_source": "real",
+                }
+                self.runs[run["id"]] = run
+                return run
+
+            def get_run(self, run_id):
+                return self.runs.get(run_id)
+
+            def mark_automation_canceled(self, run_id):
+                self.runs[run_id]["status"] = "canceled"
+
+        class Ci:
+            def __init__(self):
+                self.runs = {}
+
+            def get_test_plan(self, plan_id):
+                return {"id": plan_id} if plan_id == "regression" else None
+
+            def create_pipeline(self, payload, background=True):
+                run = {"id": "pipeline-1", "status": "queued", "device_id": payload.device_id,
+                       "target_platform": payload.target_platform}
+                self.runs[run["id"]] = run
+                return run
+
+            def get_pipeline(self, run_id):
+                return self.runs.get(run_id)
+
+            def request_cancel(self, run_id):
+                self.runs[run_id]["status"] = "canceled"
+                return self.runs[run_id]
+
+        automation, ci = Automation(), Ci()
+        self.facade.bind_delegates(automation=automation, ci=ci)
+        for index, test_ref in enumerate(("suite:smoke", "pipeline:regression"), start=2):
+            request = self.payload(
+                action_id=f"act-{index}", idempotency_key=f"inv-1/act-{index}", causation_id=f"act-{index}",
+                test_ref={"test_id": test_ref}, target_selector={"target_kind": "windows_client"},
+            )
+            accepted = self.facade.submit(request, self.principal)
+            pending = self.facade.get(accepted["run_ref"]["run_id"], "game-a", self.principal)
+            self.assertEqual(pending["execution_status"], "queued")
+            job = self.queue.get(accepted["operation_id"])
+            result = self.facade.execute_delegated_submit(job["payload"], None)
+            normalized = self.facade.get(accepted["run_ref"]["run_id"], "game-a", self.principal)
+            self.assertEqual(normalized["native_reference"]["kind"], result["native_kind"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -300,7 +300,12 @@ class IntegrationEventStore:
             run = dict(run_row)
             result = json.loads(str(snapshot["result"]))
             rules = self._rules(conn, run["project_id"])
-            decision = self.policy.evaluate(result, run, rules)
+            parent_pipeline_id = self._ci_parent_for_child(conn, run)
+            if parent_pipeline_id:
+                from app.services.integrations.trigger_policy import TriggerDecision
+                decision = TriggerDecision((), f"ci_parent_aggregates_failure:{parent_pipeline_id}")
+            else:
+                decision = self.policy.evaluate(result, run, rules)
             emitted: list[str] = []
             trigger_state = "suppressed" if decision.suppressed_reason else "shadow"
             for finding in decision.findings:
@@ -350,6 +355,24 @@ class IntegrationEventStore:
                 (canonical_json(decision_payload), now, row["id"]),
             )
             return decision_payload
+
+    @staticmethod
+    def _ci_parent_for_child(conn: DatabaseConnection, run: dict[str, Any]) -> str | None:
+        """Suppress duplicate child incidents when a CI parent owns aggregation."""
+        if run.get("native_kind") != "test_case":
+            return None
+        native_id = str(run.get("native_id") or "")
+        rows = conn.execute(
+            "SELECT id, run_ids FROM ci_pipelines WHERE status IN ('queued', 'running', 'failed', 'canceled')"
+        ).fetchall()
+        for row in rows:
+            try:
+                run_ids = json.loads(str(row["run_ids"] or "[]"))
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if native_id in {str(value) for value in run_ids}:
+                return str(row["id"])
+        return None
 
     def _ensure_default_rules(self, conn: DatabaseConnection) -> None:
         now = utc_now()

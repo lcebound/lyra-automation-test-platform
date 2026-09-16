@@ -25,3 +25,14 @@ API 查询通过 `X-Tenant-ID` 和 `X-Project-ID` 强制项目隔离。
 - Temporal Workflow ID 固定为 `investigation/<investigation_id>`。
 - 报告不可变、按 revision 查询；完成仅表示调查交付完成。
 - 未经真实执行的复现、修复、验证字段始终为 `false`。
+
+## 已实现调查闭环
+
+- Plan–Act–Observe–Evaluate–Replan 最多按全案预算运行；轮次、模型调用/token、工具读取、真实复测、设备分钟、并行分析者和墙钟截止均由代码准入。
+- Crash、Performance、Memory、Test Failure 专家仅作为 Investigator 的只读工具；所有真实动作仍经过主控制层预留预算和平台二次校验。
+- facts、evidence、relations、hypotheses、plans、reasoning cache、capability snapshots 与 audit events 均持久化；报告发布前执行引用和结论等级校验。
+- Workflow 每 8 轮可 Continue-As-New，使用兼容 patch 标记；CI 会启动 Temporal 测试服务器执行并回放真实 history。
+- Rabbit intake 使用 quorum queue、手动 ACK、非法消息 DLQ、数据库故障断连退避；三类 Agent outbox 使用可接管租约和有限重试。
+- `packs/generic.json`、`packs/unreal.json` 是经过版本和状态校验的数据包；历史案例只有人工审核后才可按 tenant/project/engine ACL 检索。
+
+`evals/run_offline.py` 是不调用模型的最低安全评测门禁。生产 HA 和真实机房故障演练不属于本仓库自动完成范围。

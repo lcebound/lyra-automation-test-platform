@@ -12,6 +12,7 @@ from game_test_agent.contracts import InvestigationCreate
 from game_test_agent.runtime import Dispatcher, LocalWorkflowBackend
 from game_test_agent.storage import AgentStore
 from game_test_agent.events import publish_once
+from game_test_agent.knowledge import KnowledgePackError, load_pack
 from game_test_agent.reports import ReportValidationError, validate_report
 
 
@@ -217,3 +218,50 @@ def test_report_validator_rejects_unsubstantiated_verification() -> None:
             "resolution": "inconclusive", "evidence": [], "claims": [],
             "verification": {"fix_verified": True},
         })
+
+
+def test_outbox_claim_is_exclusive_and_expired_lease_can_be_recovered(store: AgentStore) -> None:
+    store.create(InvestigationCreate(
+        tenant_id="default", project_id="default", goal="claim"
+    ), "claim-1")
+    claimed = store.claim_start("worker-a", lease_seconds=30)
+    assert claimed is not None
+    assert store.claim_start("worker-b", lease_seconds=30) is None
+    with store.transaction() as connection:
+        connection.exec_driver_sql(
+            "UPDATE workflow_start_outbox SET lease_expires_at = '1970-01-01T00:00:00Z' WHERE id = ?",
+            (claimed["id"],),
+        )
+    recovered = store.claim_start("worker-b", lease_seconds=30)
+    assert recovered is not None
+    assert recovered["lease_owner"] == "worker-b"
+
+
+def test_whole_investigation_budgets_and_reasoning_cache(store: AgentStore) -> None:
+    investigation = store.create(InvestigationCreate(
+        tenant_id="default", project_id="default", goal="budget", budget={"max_rounds": 2}
+    ), "whole-budget")
+    assert store.consume_budget(investigation["id"], "rounds")["remaining"] == 1
+    assert store.consume_budget(investigation["id"], "rounds")["remaining"] == 0
+    with pytest.raises(RuntimeError, match="rounds budget exhausted"):
+        store.consume_budget(investigation["id"], "rounds")
+    body = {"step_id": "step-1", "output": {"kind": "report"}}
+    store.append_ledger("reasoning_steps", investigation["id"], body, record_id="step-1")
+    assert store.reasoning_cached(investigation["id"], "step-1") == body
+
+
+def test_reviewed_case_acl_and_versioned_knowledge_pack(store: AgentStore) -> None:
+    stored = store.add_reviewed_case(
+        tenant_id="tenant-a", project_id="game-a", engine="unreal", engine_version="5.5",
+        body={"symptom": "stack-a", "verified_cause": "null dereference"}, reviewed_by="reviewer-1",
+    )
+    assert store.search_reviewed_cases(
+        tenant_id="tenant-a", project_id="game-a", engine="unreal", engine_version="5.5"
+    )[0]["id"] == stored["id"]
+    assert store.search_reviewed_cases(
+        tenant_id="tenant-a", project_id="game-b", engine="unreal", engine_version="5.5"
+    ) == []
+    pack = load_pack("unreal")
+    assert pack["status"] == "reviewed" and len(pack["sha256"]) == 64
+    with pytest.raises(KnowledgePackError):
+        load_pack("../secrets")

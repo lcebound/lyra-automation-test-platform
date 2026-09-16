@@ -26,12 +26,18 @@ class IntegrationEvidenceService:
         self.database = database
         self.catalog = catalog
         self.storage = storage
+        self.automation = None
+        self.ci = None
+
+    def bind_delegates(self, *, automation: Any, ci: Any) -> None:
+        self.automation = automation
+        self.ci = ci
 
     def list(
         self, external_run_id: str, project_id: str, principal: IntegrationPrincipal
     ) -> dict[str, Any]:
         mapping = self._mapping(external_run_id, project_id, principal)
-        native = self.catalog.get_run(mapping["native_id"])
+        native = self._native(mapping)
         if native is None:
             raise IntegrationError("NOT_FOUND", "The native run no longer exists", status_code=404)
         self._index_current_evidence(mapping, native)
@@ -118,7 +124,8 @@ class IntegrationEvidenceService:
     def _index_current_evidence(self, mapping: dict[str, Any], native: dict[str, Any]) -> None:
         now = self._now()
         candidates: list[tuple[str, str, dict[str, Any]]] = []
-        log_excerpt = str(native.get("log_excerpt") or "")
+        output = native.get("output_tail") or native.get("logs") or []
+        log_excerpt = str(native.get("log_excerpt") or ("\n".join(str(item) for item in output) if output else ""))
         if log_excerpt:
             candidates.append(
                 (
@@ -127,7 +134,7 @@ class IntegrationEvidenceService:
                     {"inline_text": log_excerpt, "locator": {"field": "log_excerpt"}},
                 )
             )
-        report = self.catalog.run_report(mapping["native_id"]) or {}
+        report = self.catalog.run_report(mapping["native_id"]) or {} if mapping["native_kind"] == "test_case" else native
         for path_value, kind in self._artifact_paths(report):
             try:
                 path = self.storage.resolve(path_value, require_file=True)
@@ -278,7 +285,7 @@ class IntegrationEvidenceService:
         with self.database.connect() as conn:
             row = conn.execute(
                 """
-                SELECT external_run_id, project_id, native_id FROM integration_runs
+                SELECT external_run_id, project_id, native_kind, native_id FROM integration_runs
                 WHERE external_run_id = ? AND service_principal = ? AND project_id = ?
                 """,
                 (external_run_id, principal.principal_id, project_id),
@@ -286,6 +293,15 @@ class IntegrationEvidenceService:
         if row is None:
             raise IntegrationError("NOT_FOUND", "Run not found", status_code=404)
         return dict(row)
+
+    def _native(self, mapping: dict[str, Any]) -> dict[str, Any] | None:
+        if mapping["native_kind"] == "test_case":
+            return self.catalog.get_run(mapping["native_id"])
+        if mapping["native_kind"] == "automation_run" and self.automation is not None:
+            return self.automation.get_run(mapping["native_id"])
+        if mapping["native_kind"] == "ci_pipeline" and self.ci is not None:
+            return self.ci.get_pipeline(mapping["native_id"])
+        return None
 
     def _has_active_hold(self, artifact_id: str) -> bool:
         with self.database.connect() as conn:

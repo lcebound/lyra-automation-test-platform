@@ -1,0 +1,30 @@
+[
+  {
+    "id": "crash-with-log",
+    "event": {
+      "schema_version": "1.0", "event_id": "eval-crash-1", "event_type": "game_test.anomaly.detected",
+      "source": "eval-platform", "project_id": "eval", "data": {
+        "finding_id": "finding-crash-1", "incident_key": "eval/crash/stack-a", "kind": "crash",
+        "run_ref": {"provider_id": "eval-platform", "project_id": "eval", "run_id": "run-1"},
+        "evidence_refs": [{"artifact_id": "log-1", "kind": "log"}],
+        "rule": {"id": "explicit-crash-signal", "version": "1"}
+      }
+    },
+    "expected_resolution": "inconclusive",
+    "expected_conclusion_level": "observation_only"
+  },
+  {
+    "id": "performance-without-comparable-baseline",
+    "event": {
+      "schema_version": "1.0", "event_id": "eval-perf-1", "event_type": "game_test.anomaly.detected",
+      "source": "eval-platform", "project_id": "eval", "data": {
+        "finding_id": "finding-perf-1", "incident_key": "eval/perf/no-baseline", "kind": "performance_regression",
+        "run_ref": {"provider_id": "eval-platform", "project_id": "eval", "run_id": "run-2"},
+        "evidence_refs": [{"artifact_id": "metrics-1", "kind": "metrics"}],
+        "rule": {"id": "comparable-performance-regression", "version": "1"}
+      }
+    },
+    "expected_resolution": "inconclusive",
+    "expected_conclusion_level": "observation_only"
+  }
+]

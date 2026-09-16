@@ -408,6 +408,7 @@ class AutomationService:
         payload: AutomationRunCreate,
         background: bool = True,
         context: ExecutionContext | None = None,
+        run_id: str | None = None,
     ) -> dict:
         suite = self.suites.get(payload.suite_id)
         if not suite:
@@ -418,7 +419,11 @@ class AutomationService:
         driver = self.execution_drivers.get(suite.driver_id)
         driver.validate(suite, target, payload)
 
-        run_id = str(uuid.uuid4())
+        run_id = run_id or str(uuid.uuid4())
+        with self._lock:
+            existing = self.runs.get(run_id)
+            if existing is not None:
+                return self._serialize(existing)
         display_device_id = self._device_id_for_target(target, payload.device_id)
         command, report_path, trace_store_path, trace_file_path, remote_trace_file_path = self._build_command(
             suite,

@@ -1,0 +1,12 @@
+{
+  "pack_id": "unreal",
+  "version": "1.0.0",
+  "status": "reviewed",
+  "engine": "unreal",
+  "checklists": {
+    "crash": ["Correlate Fatal error with the matching call stack and build symbols", "Record map, RHI, configuration, and target"],
+    "performance": ["Match RHI, scalability, resolution, map, warm-up, and capture window", "Keep CSV/Insights parser version and source hash"],
+    "memory": ["Distinguish Unreal object, allocator, GPU, and process RSS observations", "Capture GC and level unload boundaries"]
+  },
+  "limitations": ["Engine guidance does not prove a root cause and does not authorize new tools"]
+}

@@ -451,6 +451,9 @@ ci_pipeline_service = CiPipelineService(
     visual_inspection_service=visual_inspection_service,
     terminal_result_sink=integration_event_store,
 )
+integration_runs.bind_delegates(automation=automation_service, ci=ci_pipeline_service)
+integration_capabilities.bind_ci(ci_pipeline_service)
+integration_evidence.bind_delegates(automation=automation_service, ci=ci_pipeline_service)
 for saved_recording in input_recording_service.status():
     if saved_recording.get("status") != "saved" or not saved_recording.get("path"):
         continue
@@ -489,6 +492,7 @@ def create_execution_worker(
     coordinator_handlers = {
         "test_run_batch": test_run_batch_service.execute_job,
         "ci_pipeline": ci_pipeline_service.execute_pipeline_job,
+        "integration_submit": integration_runs.execute_delegated_submit,
     }
     executor_handlers = {
         "basic_run": test_runner.execute_job,

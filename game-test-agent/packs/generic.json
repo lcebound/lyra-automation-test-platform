@@ -1,0 +1,12 @@
+{
+  "pack_id": "generic",
+  "version": "1.0.0",
+  "status": "reviewed",
+  "checklists": {
+    "crash": ["Confirm the crash signal and stack identity", "Separate game failure from infrastructure failure"],
+    "test_failure": ["Preserve assertion and precondition evidence", "Use a matching build and deterministic seed"],
+    "performance": ["Require a comparable environment and qualified sample", "Report absolute SLO breach separately from regression"],
+    "memory": ["Use repeated load/unload windows", "Look for post-GC or post-unload recovery before claiming a leak"]
+  },
+  "limitations": ["A checklist is guidance and is never evidence for a current investigation"]
+}
