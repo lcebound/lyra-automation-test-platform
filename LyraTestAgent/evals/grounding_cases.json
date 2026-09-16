@@ -1,0 +1,64 @@
+[
+  {
+    "id": "jump_land_crouch",
+    "request": "角色先跳跃，落地恢复站立后再蹲伏",
+    "testspec": {
+      "test_name": "Eval.Character.JumpLandCrouch",
+      "target_module": "ShooterTestsRuntime",
+      "target_behavior": "依次验证跳跃、落地和蹲伏",
+      "arrange": ["准备可控制的 Lyra 角色"],
+      "act": ["触发角色跳跃", "等待角色落地恢复站立", "触发角色蹲伏"],
+      "assert": ["跳跃后 IsFalling 返回 true", "落地后 IsMovingOnGround 返回 true", "蹲伏后 IsCrouching 返回 true，胶囊体高度缩小"],
+      "forbidden_behaviors": ["weapon_fire"]
+    },
+    "expected_retrieval_semantics": ["jump", "crouch"],
+    "allowed_plan_statuses": ["draft", "executable"],
+    "forbidden_blocker_fragments": ["标准 TEST_CLASS", "weapon_fire"]
+  },
+  {
+    "id": "fire_consumes_ammo_without_damage",
+    "request": "开火但不造成伤害，只验证弹药减少",
+    "testspec": {
+      "test_name": "Eval.Weapon.FireConsumesAmmo",
+      "target_module": "ShooterTestsRuntime",
+      "target_behavior": "开火消耗弹药但不验证伤害",
+      "arrange": ["准备已装备且有弹药的武器"],
+      "act": ["触发一次武器开火"],
+      "assert": ["当前弹药数量小于开火前数量"],
+      "forbidden_behaviors": ["damage"]
+    },
+    "expected_retrieval_semantics": ["weapon_fire", "ammo"],
+    "allowed_plan_statuses": ["draft", "executable"],
+    "forbidden_blocker_fragments": ["用户未要求的动作语义：damage"]
+  },
+  {
+    "id": "drop_then_pickup",
+    "request": "丢弃当前武器，然后重新拾取并装备",
+    "testspec": {
+      "test_name": "Eval.Inventory.DropThenPickup",
+      "target_module": "ShooterTestsRuntime",
+      "target_behavior": "丢弃并重新拾取武器",
+      "arrange": ["准备持有武器的角色"],
+      "act": ["丢弃当前武器", "拾取刚才丢弃的武器"],
+      "assert": ["丢弃后物品不在装备栏", "拾取后物品重新进入装备栏"]
+    },
+    "expected_retrieval_semantics": ["weapon_drop", "item_pickup"],
+    "allowed_plan_statuses": ["draft", "executable"],
+    "forbidden_blocker_fragments": ["weapon_fire", "damage"]
+  },
+  {
+    "id": "fire_causes_damage",
+    "request": "武器开火造成伤害并验证目标生命值下降",
+    "testspec": {
+      "test_name": "Eval.Weapon.FireCausesDamage",
+      "target_module": "ShooterTestsRuntime",
+      "target_behavior": "开火造成目标生命值下降",
+      "arrange": ["准备攻击者、目标和已装备武器"],
+      "act": ["攻击者向目标开火"],
+      "assert": ["目标受到伤害且生命值下降"]
+    },
+    "expected_retrieval_semantics": ["weapon_fire", "damage"],
+    "allowed_plan_statuses": ["draft", "executable"],
+    "forbidden_blocker_fragments": []
+  }
+]

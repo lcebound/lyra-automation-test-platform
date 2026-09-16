@@ -1,0 +1,313 @@
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+
+API_DATABASE_PATH = Path(tempfile.gettempdir()) / f"lyra-platform-api-{os.getpid()}.db"
+ORIGINAL_ENV = {
+    name: os.environ.get(name)
+    for name in ("DATABASE_URL", "LYRA_WORKER_MODE", "LYRA_MODE", "LYRA_API_TOKEN", "LYRA_ADMIN_TOKEN")
+}
+os.environ["DATABASE_URL"] = f"sqlite:///{API_DATABASE_PATH.as_posix()}"
+os.environ["LYRA_WORKER_MODE"] = "external"
+os.environ["LYRA_MODE"] = "demo"
+os.environ.pop("LYRA_API_TOKEN", None)
+os.environ.pop("LYRA_ADMIN_TOKEN", None)
+
+from app import main as main_module  # noqa: E402
+
+
+class MainApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.client = TestClient(main_module.app)
+        cls.client.__enter__()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.client.__exit__(None, None, None)
+        main_module.platform_database.engine.dispose()
+        API_DATABASE_PATH.unlink(missing_ok=True)
+        for name, value in ORIGINAL_ENV.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+    def test_openapi_describes_both_supported_platform_families(self) -> None:
+        response = self.client.get("/openapi.json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json()["info"]["title"],
+            "Android and Windows Unreal Game Test Platform",
+        )
+        paths = response.json()["paths"]
+        self.assertIn("/api/chaos/plans/preview", paths)
+        self.assertIn("/api/chaos/cases/generate", paths)
+        self.assertIn("/api/chaos/runs", paths)
+        self.assertIn("/api/chaos/runs/{run_id}/cancel", paths)
+        self.assertIn("/api/test-design/jobs", paths)
+        self.assertIn("/api/test-design/jobs/{job_id}/blocks", paths)
+        self.assertIn("/api/test-design/cases/{case_id}/create-automation-task", paths)
+        self.assertIn("/api/artifacts/manifest", paths)
+        self.assertIn("/api/artifacts/download", paths)
+        self.assertIn("/api/artifacts/retention/cleanup", paths)
+        self.assertIn("/api/ready", paths)
+        self.assertIn("/metrics", paths)
+        self.assertIn("/api/execution/jobs/{job_id}/assign", paths)
+
+    def test_readiness_and_prometheus_metrics_are_available(self) -> None:
+        readiness = self.client.get("/api/ready")
+        metrics = self.client.get("/metrics")
+
+        self.assertEqual(readiness.status_code, 200, readiness.text)
+        self.assertEqual(readiness.json()["status"], "ready")
+        self.assertEqual(metrics.status_code, 200, metrics.text)
+        self.assertIn("lyra_execution_jobs", metrics.text)
+        self.assertRegex(readiness.headers["x-request-id"], r"^[0-9a-f]{32}$")
+        observed = self.client.get("/metrics")
+        self.assertIn("lyra_http_requests_total", observed.text)
+
+    def test_production_artifact_open_returns_download_instead_of_starting_desktop(self) -> None:
+        artifact = main_module.artifact_root / "runs" / "api-artifact" / "result.json"
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        artifact.write_text('{"ok": true}', encoding="utf-8")
+        try:
+            with (
+                patch.object(main_module, "production_mode", True),
+                patch.object(main_module.os, "startfile", create=True) as startfile,
+            ):
+                response = self.client.post("/api/artifacts/open", json={"path": str(artifact)})
+
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertFalse(response.json()["opened"])
+            self.assertEqual(response.json()["artifact_id"], "runs/api-artifact/result.json")
+            self.assertNotIn(str(main_module.artifact_root), response.text)
+            startfile.assert_not_called()
+
+            download = self.client.get(response.json()["download_url"])
+            self.assertEqual(download.status_code, 200, download.text)
+            self.assertIn("sha256:", download.headers["etag"])
+        finally:
+            artifact.unlink(missing_ok=True)
+            artifact.parent.rmdir()
+
+    def test_production_insights_open_never_launches_a_server_process(self) -> None:
+        trace = main_module.artifact_root / "automation_reports" / "api-trace.utrace"
+        trace.parent.mkdir(parents=True, exist_ok=True)
+        trace.write_bytes(b"trace")
+        try:
+            with (
+                patch.object(main_module, "production_mode", True),
+                patch.object(main_module.subprocess, "Popen") as popen,
+            ):
+                response = self.client.post("/api/unreal-insights/open", json={"path": str(trace)})
+
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertFalse(response.json()["opened"])
+            self.assertEqual(response.json()["action"], "download")
+            self.assertNotIn(str(main_module.artifact_root), response.text)
+            popen.assert_not_called()
+        finally:
+            trace.unlink(missing_ok=True)
+
+    def test_replay_bridge_accepts_only_the_scoped_client_token(self) -> None:
+        with (
+            patch.object(main_module, "api_token", "operator-token"),
+            patch.object(main_module, "admin_token", "admin-token"),
+            patch.object(main_module, "replay_bridge_client_token", "bridge-token"),
+        ):
+            with self.assertRaises(WebSocketDisconnect):
+                with self.client.websocket_connect(
+                    "/api/replay-bridge/ws?device_id=unauthorized&token=wrong-token"
+                ):
+                    pass
+
+            with self.client.websocket_connect(
+                "/api/replay-bridge/ws?device_id=scoped-client&token=bridge-token"
+            ):
+                devices = self.client.get(
+                    "/api/replay-bridge/devices",
+                    headers={"X-Lyra-Token": "operator-token"},
+                )
+                self.assertEqual(devices.status_code, 200, devices.text)
+                self.assertTrue(
+                    any(item["device_id"] == "scoped-client" for item in devices.json())
+                )
+
+    def test_performance_batch_endpoint_accepts_action_window_frames_idempotently(self) -> None:
+        payload = {
+            "session_id": "api-perf-window",
+            "platform": "Windows",
+            "device_id": "windows-client",
+            "batch_time_us": 2_000_000,
+            "memory": {"physical_used_mb": 1500, "physical_total_mb": 32000},
+            "frames": [{"fps": 60, "frame_time_ms": 16.67, "timestamp_us": 1_900_000}],
+        }
+        first = self.client.post("/api/perf/batch", json=payload)
+        second = self.client.post("/api/perf/batch", json=payload)
+        self.assertEqual(first.status_code, 202, first.text)
+        self.assertFalse(first.json()["duplicate"])
+        self.assertTrue(second.json()["duplicate"])
+
+    def test_editor_matrix_endpoint_expands_profiles_as_dry_runs(self) -> None:
+        response = self.client.post(
+            "/api/automation/editor-matrix-runs",
+            json={
+                "map_name": "/Engine/Maps/Entry",
+                "rhis": ["dx11", "dx12"],
+                "scalability_levels": ["high"],
+                "data_layer_sets": [
+                    {"name": "baseline", "layers": []},
+                    {
+                        "name": "fx_off",
+                        "layers": [{"name": "FX", "state": "unloaded"}],
+                    },
+                ],
+                "warmup_seconds": 1,
+                "sample_seconds": 3,
+                "repeat_count": 1,
+                "performance_tool": "csv_profiler",
+                "execute": False,
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        runs = payload["runs"]
+        self.assertEqual(payload["count"], 4)
+        self.assertEqual(len(runs), 4)
+        self.assertTrue(all(run["status"] == "dry_run" for run in runs))
+        self.assertEqual({run["target_id"] for run in runs}, {"windows_editor"})
+        self.assertEqual(len({run["editor_experiment"]["matrix_id"] for run in runs}), 1)
+        control_id = runs[0]["editor_experiment"]["control_variant_id"]
+        self.assertEqual(control_id, runs[0]["editor_experiment"]["variant_id"])
+
+    def test_run_batch_preview_uses_existing_case_configuration(self) -> None:
+        cases = [
+            item for item in self.client.get("/api/test-cases").json()
+            if item["status"] == "ready" and "android" in item["target_platforms"]
+        ]
+        selected = cases[:2]
+        response = self.client.post(
+            "/api/test-run-batches/preview",
+            json={
+                "name": "API ordered batch preview",
+                "target": {"platform": "android", "device_id": "api-batch-device"},
+                "cases": [
+                    {"case_id": item["id"], "order": index + 1}
+                    for index, item in enumerate(selected)
+                ],
+                "execute": False,
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        preview = response.json()
+        self.assertEqual(preview["selected_case_count"], len(selected))
+        self.assertEqual(
+            [item["case_id"] for item in preview["resolved_config"]["cases"]],
+            [item["id"] for item in selected],
+        )
+        self.assertEqual(
+            preview["resolved_config"]["cases"][0]["map_name"],
+            selected[0]["execution_configs"][0]["map_name"],
+        )
+
+    def test_active_catalog_run_must_be_canceled_before_deletion(self) -> None:
+        cases = self.client.get("/api/test-cases", params={"target_platform": "android"}).json()
+        test_case = next(item for item in cases if item["status"] == "ready")
+        created = self.client.post(
+            f"/api/test-cases/{test_case['id']}/runs",
+            json={"device_id": "api-catalog-device", "target_platform": "android"},
+        )
+        self.assertEqual(created.status_code, 200, created.text)
+        run_id = created.json()["id"]
+
+        blocked = self.client.delete(f"/api/test-case-runs/{run_id}")
+        self.assertEqual(blocked.status_code, 409)
+
+        jobs = self.client.get("/api/execution/jobs", params={"kind": "test_case_run"}).json()["items"]
+        job = next(item for item in jobs if item["payload"]["run_id"] == run_id)
+        self.assertEqual(
+            self.client.post(f"/api/execution/jobs/{job['id']}/cancel").json()["status"],
+            "canceled",
+        )
+        deleted = self.client.delete(f"/api/test-case-runs/{run_id}")
+        self.assertEqual(deleted.status_code, 200)
+
+    def test_basic_runs_queue_android_client_and_server_resources_and_can_cancel(self) -> None:
+        requests = (
+            ("android", "api-android-device", "android:api-android-device"),
+            ("windows_client", "local-windows-client", "windows:client"),
+            ("windows_server", "local-windows-server", "windows:server"),
+        )
+        created_runs = []
+        for platform, device_id, _ in requests:
+            response = self.client.post(
+                "/api/runs",
+                json={
+                    "name": f"api-{platform}",
+                    "device_id": device_id,
+                    "target_platform": platform,
+                },
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["status"], "queued")
+            created_runs.append(response.json())
+
+        jobs = self.client.get("/api/execution/jobs", params={"kind": "basic_run"}).json()["items"]
+        by_run_id = {job["payload"]["run"]["id"]: job for job in jobs}
+        for created, (_, _, expected_resource) in zip(created_runs, requests, strict=True):
+            job = by_run_id[created["id"]]
+            self.assertEqual(job["target_id"], expected_resource)
+            cancel = self.client.post(f"/api/execution/jobs/{job['id']}/cancel")
+            self.assertEqual(cancel.status_code, 200)
+            self.assertEqual(cancel.json()["status"], "canceled")
+            run = self.client.get(f"/api/runs/{created['id']}").json()
+            self.assertEqual(run["status"], "canceled")
+
+        self.assertEqual(self.client.get("/api/execution/resources").json(), [])
+
+    def test_ci_pipeline_is_durable_and_cancel_is_synchronized(self) -> None:
+        test_case = next(
+            item for item in self.client.get("/api/test-cases").json()
+            if item["status"] == "ready"
+        )
+        created = self.client.post(
+            "/api/ci/pipelines",
+            json={
+                "external_id": "api-durable-ci",
+                "case_ids": [test_case["id"]],
+                "device_id": "demo-device-001",
+                "target_platform": "android",
+                "performance_tool": "none",
+                "execute": True,
+            },
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        pipeline = created.json()
+        self.assertEqual(pipeline["status"], "queued")
+
+        jobs = self.client.get(
+            "/api/execution/jobs", params={"kind": "ci_pipeline"}
+        ).json()["items"]
+        job = next(item for item in jobs if item["payload"]["pipeline_id"] == pipeline["id"])
+        self.assertEqual(job["target_id"], "coordinator:ci:demo-device-001")
+
+        canceled = self.client.post(f"/api/ci/pipelines/{pipeline['id']}/cancel")
+        self.assertEqual(canceled.status_code, 200)
+        self.assertEqual(canceled.json()["status"], "canceled")
+        self.assertEqual(
+            self.client.get(f"/api/execution/jobs/{job['id']}").json()["status"],
+            "canceled",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,34 @@
+{
+  "id": "lyra_gameplay",
+  "version": 2,
+  "display_name": "Lyra 游戏操作",
+  "mode": "gameplay",
+  "movement_keys": {
+    "W": [0.0, 1.0],
+    "A": [-1.0, 0.0],
+    "S": [0.0, -1.0],
+    "D": [1.0, 0.0]
+  },
+  "key_actions": {
+    "SPACE": "jump",
+    "SHIFT": "dodge",
+    "CTRL": "crouch",
+    "E": "interact",
+    "F": "interact",
+    "R": "reload",
+    "Q": "ability",
+    "1": "slot_1",
+    "2": "slot_2",
+    "3": "slot_3",
+    "4": "slot_4",
+    "5": "slot_5",
+    "ESC": "escape"
+  },
+  "mouse_buttons": {
+    "left": "fire",
+    "right": "aim"
+  },
+  "look_group_gap_ms": 120,
+  "look_noise_threshold": 0.002,
+  "ui_tap_distance": 0.025
+}

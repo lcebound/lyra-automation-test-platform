@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "id": "state-driven-combat-smoke",
+  "name": "Lyra 状态同步战斗 Smoke",
+  "description": "输入持续时间沿用录制时间线，关键阶段由游戏状态同步点推进。",
+  "map_name": "/ShooterMaps/Maps/L_Expanse",
+  "started_at": "2026-07-12T00:00:00Z",
+  "saved_at": "2026-07-12T00:00:00Z",
+  "source_platform": "windows",
+  "profile": "lyra_gameplay",
+  "profile_version": 1,
+  "coordinate_space": "normalized_viewport",
+  "viewport": {
+    "x": 0, "y": 0, "width": 1920, "height": 1080, "dpi_scale": 1,
+    "dpi": 96, "screen_width": 1920, "screen_height": 1080, "orientation": "landscape"
+  },
+  "look_input_scale": [0.5, 0.5],
+  "test_environment": {"seed": 1001, "bot_count": 0, "team_id": 1},
+  "raw_events": [],
+  "actions": [
+    {
+      "at_ms": 0, "type": "checkpoint", "name": "game_ready",
+      "condition": "assert_map_loaded", "expected": "/ShooterMaps/Maps/L_Expanse", "timeout_ms": 30000, "poll_interval_ms": 200
+    },
+    {
+      "at_ms": 50, "type": "checkpoint", "name": "streaming_complete",
+      "condition": "wait_until_streaming_complete", "expected": true, "timeout_ms": 30000, "poll_interval_ms": 200
+    },
+    {"at_ms": 100, "type": "move", "duration_ms": 2000, "vector": [0, 1]},
+    {
+      "at_ms": 2200, "type": "checkpoint", "name": "player_spawned",
+      "condition": "wait_until_player_spawned", "expected": true, "timeout_ms": 15000, "poll_interval_ms": 200
+    },
+    {
+      "at_ms": 2250, "type": "checkpoint", "name": "weapon_equipped",
+      "condition": "assert_weapon_equipped", "expected": true, "timeout_ms": 10000, "poll_interval_ms": 200
+    },
+    {"at_ms": 2300, "type": "button", "name": "fire", "state": "press"},
+    {"at_ms": 2400, "type": "button", "name": "fire", "state": "release"},
+    {
+      "at_ms": 2500, "type": "checkpoint", "name": "no_fatal_log",
+      "condition": "assert_no_fatal_log", "expected": 0, "timeout_ms": 1000, "poll_interval_ms": 100
+    }
+  ],
+  "conversion_warnings": []
+}

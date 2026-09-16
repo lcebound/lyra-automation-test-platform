@@ -1,0 +1,12 @@
+{
+  "ue_root": "E:/unreal/UnrealEngine-release",
+  "project_root": "E:/unreal/Project/LyraStarterGame",
+  "project_path": "E:/unreal/Project/LyraStarterGame/LyraStarterGame.uproject",
+  "editor_cmd": "E:/unreal/UnrealEngine-release/Engine/Binaries/Win64/UnrealEditor-Cmd.exe",
+  "build_bat": "E:/unreal/UnrealEngine-release/Engine/Build/BatchFiles/Build.bat",
+  "run_uat": "E:/unreal/UnrealEngine-release/Engine/Build/BatchFiles/RunUAT.bat",
+  "execution_workspace_root": "E:/unreal/LyraAgentRuns",
+  "default_target": "LyraEditor",
+  "default_platform": "Win64",
+  "default_configuration": "Development"
+}

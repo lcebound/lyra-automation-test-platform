@@ -1,0 +1,19 @@
+{
+  "allowed_write_globs": [
+    "Source/LyraGameTests/**",
+    "Source/LyraGame/Tests/**",
+    "Plugins/*/Tests/**",
+    "Plugins/GameFeatures/ShooterTests/Source/ShooterTestsRuntime/Private/Generated/**",
+    "LyraTestAgent/generated/**",
+    "LyraTestAgent/indexes/**",
+    "LyraTestAgent/config/**",
+    "LyraTestAgent/docs/**"
+  ],
+  "forbidden_write_globs": [
+    "Source/LyraGame/**",
+    "Content/**",
+    "Config/**",
+    "*.uproject"
+  ],
+  "build_cs_requires_dependency_fix": true
+}

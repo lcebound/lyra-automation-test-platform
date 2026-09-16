@@ -1,0 +1,41 @@
+pipeline {
+  agent { label 'windows-android-device' }
+
+  environment {
+    TEST_PLATFORM_URL = 'http://127.0.0.1:8000'
+    ANDROID_DEVICE_ID = credentials('lyra-android-device-id')
+    CI_WEBHOOK_SECRET = credentials('lyra-ci-webhook-secret')
+  }
+
+  stages {
+    stage('Build Unreal Android') {
+      steps {
+        // Replace this with the project's real BuildCookRun/BuildGraph command.
+        echo 'Build Unreal Android APK here'
+      }
+    }
+
+    stage('Deploy and Test') {
+      steps {
+        powershell '''
+          ./examples/ci/invoke-ci.ps1 `
+            -ApiBase $env:TEST_PLATFORM_URL `
+            -ExternalId "jenkins-$env:BUILD_NUMBER" `
+            -ApkPath "E:\\builds\\LyraClient-arm64.apk" `
+            -DeviceId $env:ANDROID_DEVICE_ID `
+            -Provider "jenkins" `
+            -Repository $env:JOB_NAME `
+            -Branch $env:BRANCH_NAME `
+            -CommitSha $env:GIT_COMMIT `
+            -WebhookSecret $env:CI_WEBHOOK_SECRET
+        '''
+      }
+      post {
+        always {
+          junit allowEmptyResults: true, testResults: 'ci-junit-*.xml'
+          archiveArtifacts allowEmptyArchive: true, artifacts: 'ci-junit-*.xml'
+        }
+      }
+    }
+  }
+}

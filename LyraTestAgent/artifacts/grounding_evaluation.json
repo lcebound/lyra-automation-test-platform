@@ -1,0 +1,138 @@
+{
+  "summary": {
+    "case_count": 4,
+    "passed": 4,
+    "failed": 0,
+    "pass_rate": 1.0
+  },
+  "cases": [
+    {
+      "id": "jump_land_crouch",
+      "passed": true,
+      "failures": [],
+      "retrieval": {
+        "expected_semantics": [
+          "crouch",
+          "jump"
+        ],
+        "retrieved_semantics": [
+          "crouch",
+          "jump"
+        ],
+        "reference_methods": [
+          "NetworkPlayers_Jump",
+          "PlayerCrouched_BackwardMovement",
+          "PlayerCrouched_StrafeLeftMovement",
+          "PlayerCrouched_StrafeRightMovement",
+          "PlayerCrouched_RotateLeftMovement"
+        ],
+        "forbidden_hits": [],
+        "placeholder_methods": []
+      },
+      "source_count": 13,
+      "plan": {
+        "status": "draft",
+        "coverage": 0.42857142857142855,
+        "blockers": [
+          "需求 ACT-2 未绑定到参考实现：等待角色落地恢复站立",
+          "需求 ASSERT-1 未绑定到参考实现：跳跃后 IsFalling 返回 true",
+          "需求 ASSERT-2 未绑定到参考实现：落地后 IsMovingOnGround 返回 true",
+          "需求 ASSERT-3 未绑定到参考实现：蹲伏后 IsCrouching 返回 true，胶囊体高度缩小"
+        ]
+      }
+    },
+    {
+      "id": "fire_consumes_ammo_without_damage",
+      "passed": true,
+      "failures": [],
+      "retrieval": {
+        "expected_semantics": [
+          "ammo",
+          "weapon_fire"
+        ],
+        "retrieved_semantics": [
+          "ammo",
+          "weapon_fire"
+        ],
+        "reference_methods": [
+          "B_Test_AgentGeneratedFireWeapon_ConsumesAmmo"
+        ],
+        "forbidden_hits": [],
+        "placeholder_methods": []
+      },
+      "source_count": 13,
+      "plan": {
+        "status": "executable",
+        "coverage": 1.0,
+        "blockers": []
+      }
+    },
+    {
+      "id": "drop_then_pickup",
+      "passed": true,
+      "failures": [],
+      "retrieval": {
+        "expected_semantics": [
+          "item_pickup",
+          "weapon_drop"
+        ],
+        "retrieved_semantics": [
+          "inventory",
+          "item_pickup",
+          "weapon_drop"
+        ],
+        "reference_methods": [
+          "AddAndRemoveInstances_PreservesOnlyExpectedItems",
+          "B_Test_AgentGeneratedPickUpRifle_EquipsRifle",
+          "Lyra.Basic.MinimalWorld.QuickBar.RemovingActiveItemClearsSelection",
+          "NullDefinition_DoesNotCreateAnItem",
+          "Lyra.Basic.MinimalWorld.AbilityCost.ItemTagStack"
+        ],
+        "forbidden_hits": [],
+        "placeholder_methods": []
+      },
+      "source_count": 12,
+      "plan": {
+        "status": "draft",
+        "coverage": 0.4,
+        "blockers": [
+          "需求 ACT-2 未绑定到参考实现：拾取刚才丢弃的武器",
+          "需求 ASSERT-1 未绑定到参考实现：丢弃后物品不在装备栏",
+          "需求 ASSERT-2 未绑定到参考实现：拾取后物品重新进入装备栏"
+        ]
+      }
+    },
+    {
+      "id": "fire_causes_damage",
+      "passed": true,
+      "failures": [],
+      "retrieval": {
+        "expected_semantics": [
+          "damage",
+          "weapon_fire"
+        ],
+        "retrieved_semantics": [
+          "damage",
+          "weapon_fire"
+        ],
+        "reference_methods": [
+          "B_Test_AgentGeneratedPackagedClientFire_DamagesRemoteClient",
+          "CanCauseDamage_EnforcesSelfAndFriendlyFireRules",
+          "PlayerOnDamageSpawner_Eventually_LosesHealth",
+          "Enemy_WhenDamaged_LosesHealth",
+          "PlayerMissingHealth_OnHealSpawner_RestoresHealth"
+        ],
+        "forbidden_hits": [],
+        "placeholder_methods": []
+      },
+      "source_count": 14,
+      "plan": {
+        "status": "draft",
+        "coverage": 1.0,
+        "blockers": [
+          "参考实现包含用户未要求的动作语义：ammo"
+        ]
+      }
+    }
+  ]
+}

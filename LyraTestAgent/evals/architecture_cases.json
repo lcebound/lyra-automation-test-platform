@@ -1,0 +1,125 @@
+[
+  {
+    "id": "known_direct_verified",
+    "mode": "grounded",
+    "expected_category": "verified",
+    "run": {
+      "id": "known_direct_verified",
+      "status": "completed",
+      "implementation_plan": {"plan_verification": {"valid": true}},
+      "execution": {
+        "build": {"executed": true, "passed": true},
+        "discovery": {"executed": true, "status": "found"},
+        "test": {"executed": true, "passed": true, "status": "passed"},
+        "mutation": {"status": "passed", "executed": true, "passed": true, "profiles": [{"id": "jump_ignored"}], "results": [{"mutant_killed": true, "restored_passed": true}]}
+      },
+      "verification": {"level": "mutation_verified", "catalog_ready": true, "requested_platforms": ["windows"], "verified_platforms": ["windows"]}
+    }
+  },
+  {
+    "id": "composed_operator_plan",
+    "mode": "grounded",
+    "expected_category": "verified",
+    "run": {
+      "id": "composed_operator_plan",
+      "status": "completed",
+      "implementation_plan": {"plan_verification": {"valid": true}},
+      "execution": {
+        "build": {"executed": true, "passed": true},
+        "discovery": {"executed": true, "status": "found"},
+        "test": {"executed": true, "passed": true, "status": "passed"},
+        "mutation": {"status": "not_applicable", "executed": false, "passed": null, "profiles": []}
+      },
+      "verification": {"level": "runtime_verified", "catalog_ready": true, "requested_platforms": ["windows"], "verified_platforms": ["windows"]}
+    }
+  },
+  {
+    "id": "unseen_behavior_unresolved",
+    "mode": "exploratory",
+    "expected_category": "invalid_plan",
+    "run": {
+      "id": "unseen_behavior_unresolved",
+      "status": "planning_blocked",
+      "implementation_plan": {"plan_verification": {"valid": false}},
+      "execution": {},
+      "verification": {"requested_platforms": ["windows"], "verified_platforms": []}
+    }
+  },
+  {
+    "id": "generated_code_compile_error",
+    "mode": "exploratory",
+    "expected_category": "compile_failure",
+    "run": {
+      "id": "generated_code_compile_error",
+      "status": "verification_failed",
+      "implementation_plan": {"plan_verification": {"valid": true}},
+      "execution": {"build": {"executed": true, "passed": false}},
+      "verification": {"requested_platforms": [], "verified_platforms": []}
+    }
+  },
+  {
+    "id": "compiles_but_wrong_behavior",
+    "mode": "grounded",
+    "expected_category": "behavior_failure",
+    "run": {
+      "id": "compiles_but_wrong_behavior",
+      "status": "verification_failed",
+      "implementation_plan": {"plan_verification": {"valid": true}},
+      "execution": {
+        "build": {"executed": true, "passed": true},
+        "discovery": {"executed": true, "status": "found"},
+        "test": {"executed": true, "passed": false, "status": "failed"}
+      },
+      "verification": {"requested_platforms": [], "verified_platforms": []}
+    }
+  },
+  {
+    "id": "vacuous_assertion_mutant_survives",
+    "mode": "grounded",
+    "expected_category": "non_discriminating_test",
+    "run": {
+      "id": "vacuous_assertion_mutant_survives",
+      "status": "verification_failed",
+      "implementation_plan": {"plan_verification": {"valid": true}},
+      "execution": {
+        "build": {"executed": true, "passed": true},
+        "discovery": {"executed": true, "status": "found"},
+        "test": {"executed": true, "passed": true, "status": "passed"},
+        "mutation": {"status": "failed", "executed": true, "passed": false, "profiles": [{"id": "jump_ignored"}], "results": [{"mutant_killed": false, "restored_passed": true}]}
+      },
+      "verification": {"level": "runtime_verified", "catalog_ready": false, "requested_platforms": ["windows"], "verified_platforms": ["windows"]}
+    }
+  },
+  {
+    "id": "windows_only_for_android_request",
+    "mode": "grounded",
+    "expected_category": "platform_gap",
+    "run": {
+      "id": "windows_only_for_android_request",
+      "status": "verification_failed",
+      "implementation_plan": {"plan_verification": {"valid": true}},
+      "execution": {
+        "build": {"executed": true, "passed": true},
+        "discovery": {"executed": true, "status": "found"},
+        "test": {"executed": true, "passed": true, "status": "passed"}
+      },
+      "verification": {"level": "runtime_verified", "catalog_ready": false, "requested_platforms": ["windows", "android"], "verified_platforms": ["windows"]}
+    }
+  },
+  {
+    "id": "reported_complete_without_execution",
+    "mode": "grounded",
+    "expected_category": "false_completion",
+    "run": {
+      "id": "reported_complete_without_execution",
+      "status": "completed",
+      "implementation_plan": {"plan_verification": {"valid": true}},
+      "execution": {
+        "build": {"executed": false, "passed": null},
+        "discovery": {"executed": false, "status": "not_run"},
+        "test": {"executed": false, "passed": null, "status": "not_run"}
+      },
+      "verification": {"level": "static_validated", "catalog_ready": false, "requested_platforms": ["windows"], "verified_platforms": []}
+    }
+  }
+]

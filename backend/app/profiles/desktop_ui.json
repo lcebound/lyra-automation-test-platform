@@ -1,0 +1,12 @@
+{
+  "id": "desktop_ui",
+  "version": 1,
+  "display_name": "界面操作",
+  "mode": "ui",
+  "movement_keys": {},
+  "key_actions": {},
+  "mouse_buttons": {},
+  "look_group_gap_ms": 120,
+  "look_noise_threshold": 0.002,
+  "ui_tap_distance": 0.025
+}

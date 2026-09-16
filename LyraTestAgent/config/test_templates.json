@@ -1,0 +1,11 @@
+{
+  "default": {
+    "type": "AutomationTest",
+    "description": "Fallback Unreal Automation Test template. Use only when no CQTest pattern is available."
+  },
+  "cqtest": {
+    "type": "CQTest",
+    "description": "Preferred Lyra test style for Phase 1 when matching CQTest examples exist."
+  }
+}
+

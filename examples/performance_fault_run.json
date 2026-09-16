@@ -1,0 +1,27 @@
+{
+  "target_platform": "windows_client",
+  "device_id": "local-windows-client",
+  "priority": 50,
+  "plan": {
+    "seed": 42,
+    "control": false,
+    "warmup_seconds": 8,
+    "cooldown_seconds": 5,
+    "gap_seconds": 2,
+    "dataset_split": "development",
+    "build_commit": "unknown",
+    "scenario_id": "front_end_idle",
+    "quality_profile": "high",
+    "expected_frame_budget_ms": 16.667,
+    "baseline_timeout_seconds": 25,
+    "reference_control_run_id": null,
+    "faults": [
+      {
+        "type": "game_thread_cpu",
+        "duration_seconds": 5,
+        "intensity": 8,
+        "pattern": "ramp"
+      }
+    ]
+  }
+}

@@ -1,0 +1,23 @@
+stages:
+  - build
+  - game-test
+
+build-android:
+  stage: build
+  tags: [windows, unreal]
+  script:
+    - Write-Host "Run the project's BuildGraph or BuildCookRun command here"
+  artifacts:
+    paths:
+      - build/LyraClient-arm64.apk
+
+android-game-test:
+  stage: game-test
+  tags: [windows, android-device]
+  needs: [build-android]
+  script:
+    - ./examples/ci/invoke-ci.ps1 -ApiBase $env:TEST_PLATFORM_URL -ExternalId "gitlab-$env:CI_PIPELINE_ID" -ApkPath "build/LyraClient-arm64.apk" -DeviceId $env:ANDROID_DEVICE_ID -Provider "gitlab" -Repository $env:CI_PROJECT_PATH -Branch $env:CI_COMMIT_REF_NAME -CommitSha $env:CI_COMMIT_SHA
+  artifacts:
+    when: always
+    reports:
+      junit: ci-junit-*.xml

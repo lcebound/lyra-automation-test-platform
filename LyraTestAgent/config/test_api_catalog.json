@@ -1,0 +1,66 @@
+[
+  {
+    "symbol": "ACharacter",
+    "header": "GameFramework/Character.h",
+    "include": "GameFramework/Character.h",
+    "functions": ["Jump", "StopJumping", "Crouch", "UnCrouch", "GetCharacterMovement", "GetCapsuleComponent"],
+    "capabilities": {
+      "jump": {"act": ["Jump", "StopJumping"], "access": ["GetCharacterMovement"]},
+      "crouch": {"act": ["Crouch", "UnCrouch"], "access": ["GetCharacterMovement", "GetCapsuleComponent"]},
+      "grounded": {"access": ["GetCharacterMovement"]},
+      "capsule": {"access": ["GetCapsuleComponent"]}
+    }
+  },
+  {
+    "symbol": "UCharacterMovementComponent",
+    "header": "GameFramework/CharacterMovementComponent.h",
+    "include": "GameFramework/CharacterMovementComponent.h",
+    "functions": ["IsFalling", "IsMovingOnGround", "IsCrouching", "GetMaxSpeed"],
+    "capabilities": {
+      "jump": {"assert": ["IsFalling"]},
+      "airborne": {"assert": ["IsFalling"]},
+      "grounded": {"assert": ["IsMovingOnGround"]},
+      "crouch": {"assert": ["IsCrouching"]},
+      "movement": {"assert": ["GetMaxSpeed"]}
+    }
+  },
+  {
+    "symbol": "AActor",
+    "header": "GameFramework/Actor.h",
+    "include": "GameFramework/Actor.h",
+    "functions": ["GetActorLocation", "GetVelocity", "GetActorForwardVector"],
+    "capabilities": {
+      "move_forward": {"access": ["GetActorForwardVector"]},
+      "horizontal_velocity": {"assert": ["GetVelocity"]},
+      "horizontal_displacement": {"arrange": ["GetActorLocation"], "assert": ["GetActorLocation"]}
+    }
+  },
+  {
+    "symbol": "UCapsuleComponent",
+    "header": "Components/CapsuleComponent.h",
+    "include": "Components/CapsuleComponent.h",
+    "functions": ["GetUnscaledCapsuleHalfHeight", "GetScaledCapsuleHalfHeight", "SetCapsuleHalfHeight"],
+    "capabilities": {
+      "capsule": {"assert": ["GetUnscaledCapsuleHalfHeight", "GetScaledCapsuleHalfHeight"]}
+    }
+  },
+  {
+    "symbol": "APawn",
+    "header": "GameFramework/Pawn.h",
+    "include": "GameFramework/Pawn.h",
+    "functions": ["AddMovementInput", "GetController", "GetMovementComponent"],
+    "capabilities": {
+      "move_forward": {"act": ["AddMovementInput"], "access": ["GetMovementComponent"]},
+      "movement": {"act": ["AddMovementInput"], "access": ["GetMovementComponent"]}
+    }
+  },
+  {
+    "symbol": "APlayerController",
+    "header": "GameFramework/PlayerController.h",
+    "include": "GameFramework/PlayerController.h",
+    "functions": ["GetPawn", "SetControlRotation"],
+    "capabilities": {
+      "movement": {"act": ["SetControlRotation"], "access": ["GetPawn"]}
+    }
+  }
+]

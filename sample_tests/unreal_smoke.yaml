@@ -1,0 +1,12 @@
+name: unreal_smoke
+description: Basic smoke flow for Android Unreal game.
+steps:
+  - action: launch
+    timeout_seconds: 30
+  - action: wait_for_log
+    pattern: "LogInit"
+    timeout_seconds: 20
+  - action: capture_performance
+    duration_seconds: 15
+  - action: collect_logcat
+    lines: 500

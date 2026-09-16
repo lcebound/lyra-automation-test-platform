@@ -1,0 +1,19 @@
+name: lyra_android_smoke
+description: Basic Android smoke flow for LyraStarterGame.
+steps:
+  - action: launch
+    launch_args:
+      - "/ShooterMaps/Maps/L_Expanse"
+      - "-log"
+      - "-norhithread"
+      - "-ClearVulkanBinaryProgramCache"
+      - "-r.Vulkan.PipelineCacheLoad=0"
+    timeout_seconds: 45
+  - action: wait_for_log
+    pattern: "LoadMap(/ShooterMaps/Maps/L_Expanse)"
+    timeout_seconds: 30
+  - action: capture_performance
+    duration_seconds: 20
+  - action: collect_logcat
+    lines: 800
+    unreal_log_lines: 400

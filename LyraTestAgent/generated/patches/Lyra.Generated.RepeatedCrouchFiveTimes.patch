@@ -1,0 +1,47 @@
+diff --git a/Plugins/GameFeatures/ShooterTests/Source/ShooterTestsRuntime/Private/Generated/Lyra_Generated_RepeatedCrouchFiveTimes.cpp b/Plugins/GameFeatures/ShooterTests/Source/ShooterTestsRuntime/Private/Generated/Lyra_Generated_RepeatedCrouchFiveTimes.cpp
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/Plugins/GameFeatures/ShooterTests/Source/ShooterTestsRuntime/Private/Generated/Lyra_Generated_RepeatedCrouchFiveTimes.cpp
+@@ -0,0 +1,41 @@
++// LyraTestAgent MVP 生成。
++// 这是基于参考测试生成的草稿，必须编译并通过测试后才能视为可用。
++// 参考实现：
++// - Plugins/GameFeatures/ShooterTests/Source/ShooterTestsRuntime/Private/ShooterTestsActorAnimationTests.cpp
++
++#include "CQTest.h"
++
++#if WITH_AUTOMATION_TESTS
++
++#include "Character/LyraHeroComponent.h"
++#include "Equipment/LyraEquipmentManagerComponent.h"
++#include "Equipment/LyraPickupDefinition.h"
++#include "Helpers/CQTestAssetFilterBuilder.h"
++#include "Helpers/CQTestAssetHelper.h"
++#include "Utilities/ShooterTestsActorTest.h"
++#include "Weapons/LyraWeaponInstance.h"
++#include "Weapons/LyraWeaponSpawner.h"
++
++TEST_CLASS_WITH_FLAGS(FLyraGenerated_Lyra_Generated_RepeatedCrouchFiveTimes, "Lyra.Generated", EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
++{
++	// 准备步骤
++	// - 生成或获取测试用玩家角色
++	// - 确保角色可以接收蹲伏输入
++
++	// 执行动作
++	// - 执行蹲伏输入（切换蹲伏状态）
++	// - 验证角色处于蹲伏状态
++	// - 再次执行蹲伏输入（切换回站立）
++	// - 验证角色处于站立状态
++	// - 重复上述"蹲下-站起"过程共计五次
++
++	TEST_METHOD(B_Test_RepeatedCrouchFiveTimes)
++	{
++		// 断言检查
++			ASSERT_THAT(IsTrue(false)); // 待实现：每次蹲伏输入后，角色 bIsCrouched 为 true
++			ASSERT_THAT(IsTrue(false)); // 待实现：每次站立输入后，角色 bIsCrouched 为 false
++			ASSERT_THAT(IsTrue(false)); // 待实现：五次循环结束后，角色处于站立状态
++	}
++}
++
++#endif // WITH_AUTOMATION_TESTS

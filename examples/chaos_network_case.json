@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "case_id": "android_packet_loss_recovery",
+  "name": "Android 客户端丢包后的状态恢复",
+  "description": "验证客户端网络受损期间服务端保持健康，恢复后客户端状态重新收敛。",
+  "map_name": "/ShooterMaps/Maps/L_Expanse",
+  "seed": 42,
+  "warmup_seconds": 5,
+  "cooldown_seconds": 5,
+  "topology": {
+    "roles": [
+      {
+        "role_id": "server",
+        "kind": "dedicated_server"
+      },
+      {
+        "role_id": "client_a",
+        "kind": "android_client",
+        "device_id": "<adb-serial>"
+      },
+      {
+        "role_id": "client_b",
+        "kind": "windows_client"
+      }
+    ],
+    "links": [
+      {
+        "link_id": "client_a_server",
+        "source_role_id": "client_a",
+        "target_role_id": "server"
+      },
+      {
+        "link_id": "client_b_server",
+        "source_role_id": "client_b",
+        "target_role_id": "server"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "action_id": "client_a_state_probe",
+      "role_id": "client_a",
+      "at_seconds": 10,
+      "action": "query_state",
+      "parameters": {
+        "fields": ["world", "player", "diagnostics"]
+      }
+    }
+  ],
+  "faults": [
+    {
+      "fault_id": "client_a_loss",
+      "type": "packet_loss",
+      "link_id": "client_a_server",
+      "direction": "bidirectional",
+      "start_seconds": 8,
+      "start_jitter_seconds": 0.5,
+      "duration_seconds": 15,
+      "parameters": {
+        "packet_loss_percent": 10
+      }
+    }
+  ],
+  "assertions": [
+    {
+      "assertion_id": "client_a_ready_before_fault",
+      "phase": "steady_state",
+      "observer_role_id": "client_a",
+      "metric": "player.ready",
+      "operator": "equals",
+      "expected": true
+    },
+    {
+      "assertion_id": "client_a_stays_alive",
+      "phase": "during_fault",
+      "fault_id": "client_a_loss",
+      "observer_role_id": "client_a",
+      "metric": "player.alive",
+      "operator": "equals",
+      "expected": true
+    },
+    {
+      "assertion_id": "client_a_recovers",
+      "phase": "recovery",
+      "fault_id": "client_a_loss",
+      "observer_role_id": "client_a",
+      "metric": "player.ready",
+      "operator": "equals",
+      "expected": true,
+      "within_seconds": 5
+    }
+  ]
+}

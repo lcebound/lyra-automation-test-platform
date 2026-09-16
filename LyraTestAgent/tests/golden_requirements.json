@@ -1,0 +1,19 @@
+[
+  {"request":"连续跳五下","required":["jump"],"forbidden":[],"counts":{"jump":5},"order":["jump"]},
+  {"request":"开火但不验证伤害，只验证弹药减少","required":["weapon_fire","ammo"],"forbidden":["damage"],"order":["weapon_fire","ammo"]},
+  {"request":"先蹲下，再向前走，然后开火","required":["crouch","move_forward","weapon_fire"],"forbidden":[],"order":["crouch","move_forward","weapon_fire"]},
+  {"request":"一边蹲着向前走，一边开火","required":["crouch","move_forward","weapon_fire"],"forbidden":[],"concurrent":["crouch","move_forward","weapon_fire"]},
+  {"request":"射击目标并验证生命值下降","required":["weapon_fire","damage"],"forbidden":[]},
+  {"request":"只拾取并装备步枪，不要开火","required":["item_pickup","inventory"],"forbidden":["weapon_fire"]},
+  {"request":"向前移动三次","required":["move_forward"],"forbidden":[],"counts":{"move_forward":3}},
+  {"request":"添加 GameplayTag，但不要触发技能","required":["gameplay_tag"],"forbidden":[]},
+  {"request":"联机客户端开火并造成伤害","required":["weapon_fire","damage"],"forbidden":[],"network":true},
+  {"request":"跳 2 下后蹲伏","required":["jump","crouch"],"forbidden":[],"counts":{"jump":2},"order":["jump","crouch"]},
+  {"request":"丢弃枪械然后捡起","required":["weapon_drop","item_pickup"],"forbidden":[],"order":["weapon_drop","item_pickup"],"enables":[["weapon_drop","item_pickup"]]},
+  {"request":"把枪扔掉再捡回来","required":["weapon_drop","item_pickup"],"forbidden":[],"order":["weapon_drop","item_pickup"]},
+  {"request":"drop weapon then pick it up","required":["weapon_drop","item_pickup"],"forbidden":[],"order":["weapon_drop","item_pickup"]},
+  {"request":"丢弃武器但不要重新拾取","required":["weapon_drop"],"forbidden":["item_pickup"]},
+  {"request":"连续丢弃两次","required":["weapon_drop"],"forbidden":[],"counts":{"weapon_drop":2}},
+  {"request":"先拾取步枪，再丢弃","required":["item_pickup","weapon_drop"],"forbidden":[],"order":["item_pickup","weapon_drop"]},
+  {"request":"同时拾取物品并装备","required":["item_pickup","inventory"],"forbidden":[],"concurrent":["item_pickup","inventory"]}
+]

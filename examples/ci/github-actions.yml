@@ -1,0 +1,35 @@
+name: Lyra Android game test
+
+on:
+  workflow_dispatch:
+  pull_request:
+
+jobs:
+  android-game-test:
+    runs-on: [self-hosted, Windows, Unreal, Android]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Unreal Android APK
+        shell: pwsh
+        run: Write-Host "Run the project's BuildGraph or BuildCookRun command here"
+      - name: Deploy APK and run quality gate
+        shell: pwsh
+        env:
+          CI_WEBHOOK_SECRET: ${{ secrets.CI_WEBHOOK_SECRET }}
+          ANDROID_DEVICE_ID: ${{ secrets.ANDROID_DEVICE_ID }}
+          TEST_PLATFORM_URL: ${{ vars.TEST_PLATFORM_URL }}
+        run: |
+          ./examples/ci/invoke-ci.ps1 `
+            -ApiBase $env:TEST_PLATFORM_URL `
+            -ExternalId "github-${{ github.run_id }}-${{ github.run_attempt }}" `
+            -ApkPath "build/LyraClient-arm64.apk" `
+            -DeviceId $env:ANDROID_DEVICE_ID `
+            -Provider "github_actions" `
+            -Repository "${{ github.repository }}" `
+            -Branch "${{ github.ref_name }}" `
+            -CommitSha "${{ github.sha }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: game-test-junit
+          path: ci-junit-*.xml

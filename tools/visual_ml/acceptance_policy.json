@@ -1,0 +1,19 @@
+{
+  "version": "visual-ml-acceptance-v1",
+  "patchcore": {
+    "minimum_train_normal": 100,
+    "minimum_test_anomaly": 30,
+    "minimum_devices": 2,
+    "minimum_builds": 2,
+    "minimum_test_precision": 0.8,
+    "minimum_test_recall": 0.9,
+    "maximum_test_false_positive_rate": 0.05,
+    "maximum_mean_inference_ms": 500
+  },
+  "ocr": {
+    "minimum_ground_truth_samples": 50,
+    "minimum_text_accuracy": 0.95,
+    "maximum_p95_inference_ms": 1000
+  },
+  "gate_rule": "PatchCore and OCR may block CI only after every applicable criterion passes; rules and approved ROI baselines remain the only eligible blockers before then."
+}
