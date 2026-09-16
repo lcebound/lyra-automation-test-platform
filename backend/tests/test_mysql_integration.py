@@ -48,7 +48,10 @@ class MysqlIntegrationTests(unittest.TestCase):
         tasks = AgentTaskStore(self.database)
         tasks.save("task-1", "2026-07-14T00:00:00+00:00", {"id": "task-1", "version": 1})
         tasks.save("task-1", "2026-07-14T00:00:01+00:00", {"id": "task-1", "version": 2})
-        self.assertEqual(tasks.load_all(), [{"id": "task-1", "version": 2}])
+        self.assertEqual(
+            tasks.load_all(),
+            [{"id": "task-1", "version": 2, "record_version": 2}],
+        )
 
         catalog = CatalogService(AdbService(), database=self.database)
         self.assertGreater(len(catalog.list_cases()), 0)
