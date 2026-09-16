@@ -75,7 +75,7 @@ class IntegrationEvidenceService:
             code = "EVIDENCE_EXPIRED" if record["availability"] == "expired" else "NOT_FOUND"
             raise IntegrationError(code, "Evidence is unavailable", status_code=410 if code.endswith("EXPIRED") else 404)
         expires_at = record.get("expires_at")
-        if expires_at and expires_at < self._now():
+        if expires_at and expires_at < self._now() and not self._has_active_hold(artifact_id):
             with self.database.connect() as conn:
                 conn.execute(
                     "UPDATE integration_artifacts SET availability = 'expired', updated_at = ? WHERE artifact_id = ?",
@@ -234,6 +234,15 @@ class IntegrationEvidenceService:
         if row is None:
             raise IntegrationError("NOT_FOUND", "Run not found", status_code=404)
         return dict(row)
+
+    def _has_active_hold(self, artifact_id: str) -> bool:
+        with self.database.connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM integration_artifact_holds "
+                "WHERE artifact_id = ? AND expires_at > ? LIMIT 1",
+                (artifact_id, self._now()),
+            ).fetchone()
+        return row is not None
 
     @staticmethod
     def _record(row) -> dict[str, Any]:

@@ -145,6 +145,20 @@ Windows 本地资源也按节点隔离。请求中的 `device_id`/目标 ID 可�
 
 执行架构、状态机和结果判定规则见 `docs/execution-architecture.md`。
 
+### 独立 Game Test Agent 接入
+
+平台提供版本化的 `/api/integrations/v1` 接口和独立的 `integrations/platform-mcp` MCP Adapter。Adapter 只持有专用 `AGENT_SERVICE_TOKEN` 并通过 HTTP 调用平台，不导入后端业务代码，也不直连数据库。当前支持能力发现、测试搜索、目标查询、幂等提交、动作对账、运行查询/取消、证据读取和运行比较。
+
+事件模式使用终态快照、确定性触发规则和事务 Outbox/Inbox。默认 `AGENT_AUTO_TRIGGER_ENABLED=false`，此时规则只写 shadow 决策，不向 Agent 发消息。开发环境启动 RabbitMQ 后，可独立运行触发与 Outbox Worker：
+
+```powershell
+docker compose up -d mysql rabbitmq
+$env:PYTHONPATH=(Resolve-Path backend).Path
+backend\.venv\Scripts\python.exe -m app.integration_worker
+```
+
+`AGENT_INTEGRATION_ENABLED=true` 才会在业务终态事务内保存结果快照和触发任务。确认 Agent 消费端、项目映射、Broker ACL 和报告回传均已配置后，再按项目开启 `AGENT_AUTO_TRIGGER_ENABLED=true`。Agent 发起的复测带来源链，平台默认只追加原调查，不自动递归开新调查。详细契约和分期边界见 [`docs/独立游戏测试Agent-当前平台改造设计.md`](docs/独立游戏测试Agent-当前平台改造设计.md)。
+
 服务器压测的 BotClient、场景格式、容量门禁和 LoadNode 协议见 `docs/server-load-testing.md`。
 
 用于面试准备和系统复习的完整技术说明见 [`docs/面试复习-项目架构与技术要点.md`](docs/面试复习-项目架构与技术要点.md)。该文档按总体架构、任务调度、Driver、跨端回放、性能诊断、CI、Agent、设计取舍和高频追问组织，代码架构变化后应同步更新。

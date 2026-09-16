@@ -24,9 +24,16 @@ from app.storage.schema import (
     execution_resource_leases,
     devices,
     integration_artifacts,
+    integration_artifact_holds,
     integration_commands,
     integration_result_snapshots,
     integration_runs,
+    agent_trigger_jobs,
+    agent_trigger_rules,
+    agent_findings,
+    agent_event_outbox,
+    agent_event_inbox,
+    agent_investigation_links,
     worker_nodes,
     performance_ingest_batches,
     performance_fault_plans,
@@ -381,6 +388,21 @@ def _create_game_test_integration_domain(connection: Connection) -> None:
             index.create(connection, checkfirst=True)
 
 
+def _create_game_test_event_domain(connection: Connection) -> None:
+    for table in (
+        integration_artifact_holds,
+        agent_trigger_jobs,
+        agent_trigger_rules,
+        agent_findings,
+        agent_event_outbox,
+        agent_event_inbox,
+        agent_investigation_links,
+    ):
+        table.create(connection, checkfirst=True)
+        for index in table.indexes:
+            index.create(connection, checkfirst=True)
+
+
 MIGRATIONS: tuple[tuple[str, Migration], ...] = (
     ("20260722_001_persistent_execution_queue", _create_persistent_execution_queue),
     ("20260803_001_performance_ingest", _create_performance_ingest),
@@ -402,6 +424,7 @@ MIGRATIONS: tuple[tuple[str, Migration], ...] = (
     ("20260909_001_chaos_experiment_library", _create_chaos_experiment_library),
     ("20260909_002_chaos_regression_and_recovery", _create_chaos_regression_and_recovery),
     ("20260916_001_game_test_integration_domain", _create_game_test_integration_domain),
+    ("20260916_002_game_test_event_domain", _create_game_test_event_domain),
 )
 
 

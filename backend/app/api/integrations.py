@@ -12,6 +12,7 @@ from app.services.integrations.capabilities import IntegrationCapabilities
 from app.services.integrations.evidence import IntegrationEvidenceService
 from app.services.integrations.run_facade import IntegrationError, IntegrationRunFacade
 from app.services.integrations.schemas import RunComparisonRequest, RunSubmit
+from app.services.integrations.report_consumer import InvestigationReportStore
 
 
 def create_integration_router(
@@ -19,6 +20,7 @@ def create_integration_router(
     capabilities: IntegrationCapabilities,
     runs: IntegrationRunFacade,
     evidence: IntegrationEvidenceService,
+    reports: InvestigationReportStore,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/integrations/v1", tags=["game-test-integration"])
 
@@ -137,6 +139,29 @@ def create_integration_router(
     def compare_runs(request: Request, payload: RunComparisonRequest):
         principal = authorize(request, "runs:read")
         return runs.compare(payload, principal)
+
+    @router.get("/investigations")
+    def list_investigations(
+        request: Request,
+        project_id: str = Query(min_length=1, max_length=128),
+        limit: int = Query(default=50, ge=1, le=100),
+    ):
+        principal = authorize(request, "runs:read")
+        project_access(principal, project_id)
+        return {"items": reports.list(project_id, limit=limit)}
+
+    @router.get("/investigations/{investigation_id}")
+    def get_investigation(
+        investigation_id: str,
+        request: Request,
+        project_id: str = Query(min_length=1, max_length=128),
+    ):
+        principal = authorize(request, "runs:read")
+        project_access(principal, project_id)
+        value = reports.get(investigation_id, project_id)
+        if value is None:
+            raise IntegrationError("NOT_FOUND", "Investigation was not found", status_code=404)
+        return value
 
     return router
 

@@ -21,6 +21,8 @@ pi-main/
 backend/.coverage
 .coverage
 htmlcov/
+/ci-fixtures/
+/ci-artifacts/
 LyraTestAgent/generated/reports/
 LyraTestAgent/generated/state/
 tools/visual_ml/.venv*/

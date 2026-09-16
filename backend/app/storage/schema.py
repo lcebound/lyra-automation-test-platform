@@ -214,6 +214,140 @@ integration_artifacts = Table(
 Index("idx_integration_artifacts_run", integration_artifacts.c.external_run_id, integration_artifacts.c.kind)
 Index("idx_integration_artifacts_expiry", integration_artifacts.c.expires_at)
 
+integration_artifact_holds = Table(
+    "integration_artifact_holds",
+    metadata,
+    _id(),
+    Column("artifact_id", String(255), nullable=False),
+    Column("investigation_id", String(255), nullable=False),
+    _timestamp("expires_at"),
+    _timestamp("created_at"),
+    UniqueConstraint("artifact_id", "investigation_id", name="uq_integration_artifact_hold"),
+)
+Index("idx_integration_artifact_holds_expiry", integration_artifact_holds.c.expires_at)
+
+agent_trigger_jobs = Table(
+    "agent_trigger_jobs",
+    metadata,
+    _id(),
+    Column("external_run_id", String(255), nullable=False),
+    Column("result_revision", Integer, nullable=False),
+    Column("status", String(32), nullable=False),
+    Column("attempt", Integer, nullable=False, server_default=text("0")),
+    Column("lease_owner", String(255), nullable=False, server_default=text("''")),
+    _timestamp("lease_expires_at", nullable=True),
+    _timestamp("next_attempt_at"),
+    Column("decision", _large_json_text(), nullable=False, server_default=text("('{}')")),
+    Column("last_error", Text, nullable=False, server_default=text("('')")),
+    _timestamp("created_at"),
+    _timestamp("updated_at"),
+    UniqueConstraint("external_run_id", "result_revision", name="uq_agent_trigger_result"),
+)
+Index(
+    "idx_agent_trigger_jobs_claim",
+    agent_trigger_jobs.c.status,
+    agent_trigger_jobs.c.next_attempt_at,
+    agent_trigger_jobs.c.lease_expires_at,
+)
+
+agent_trigger_rules = Table(
+    "agent_trigger_rules",
+    metadata,
+    _id(),
+    Column("rule_id", String(255), nullable=False),
+    Column("version", String(64), nullable=False),
+    Column("project_id", String(128), nullable=False),
+    Column("kind", String(64), nullable=False),
+    Column("severity", String(32), nullable=False),
+    Column("policy", _large_json_text(), nullable=False),
+    Column("enabled", Integer, nullable=False, server_default=text("1")),
+    _timestamp("created_at"),
+    UniqueConstraint("rule_id", "version", "project_id", name="uq_agent_trigger_rule_version"),
+)
+Index("idx_agent_trigger_rules_enabled", agent_trigger_rules.c.project_id, agent_trigger_rules.c.enabled)
+
+agent_findings = Table(
+    "agent_findings",
+    metadata,
+    _id("finding_id"),
+    Column("external_run_id", String(255), nullable=False),
+    Column("result_revision", Integer, nullable=False),
+    Column("project_id", String(128), nullable=False),
+    Column("incident_key", String(512), nullable=False),
+    Column("kind", String(64), nullable=False),
+    Column("severity", String(32), nullable=False),
+    Column("rule_id", String(255), nullable=False),
+    Column("rule_version", String(64), nullable=False),
+    Column("facts", _large_json_text(), nullable=False),
+    Column("trigger_decision", String(32), nullable=False),
+    _timestamp("created_at"),
+    UniqueConstraint(
+        "external_run_id", "result_revision", "rule_id", "rule_version",
+        name="uq_agent_finding_result_rule",
+    ),
+)
+Index("idx_agent_findings_incident", agent_findings.c.incident_key, agent_findings.c.created_at)
+
+agent_event_outbox = Table(
+    "agent_event_outbox",
+    metadata,
+    _id("event_id"),
+    Column("event_type", String(128), nullable=False),
+    Column("routing_key", String(255), nullable=False),
+    Column("payload_hash", String(64), nullable=False),
+    Column("payload", _large_json_text(), nullable=False),
+    Column("status", String(32), nullable=False),
+    Column("attempt", Integer, nullable=False, server_default=text("0")),
+    Column("lease_owner", String(255), nullable=False, server_default=text("''")),
+    _timestamp("lease_expires_at", nullable=True),
+    _timestamp("next_attempt_at"),
+    Column("last_error", Text, nullable=False, server_default=text("('')")),
+    _timestamp("created_at"),
+    _timestamp("published_at", nullable=True),
+)
+Index(
+    "idx_agent_event_outbox_claim",
+    agent_event_outbox.c.status,
+    agent_event_outbox.c.next_attempt_at,
+    agent_event_outbox.c.lease_expires_at,
+)
+
+agent_event_inbox = Table(
+    "agent_event_inbox",
+    metadata,
+    _id(),
+    Column("source", String(128), nullable=False),
+    Column("event_id", String(255), nullable=False),
+    Column("event_type", String(128), nullable=False),
+    Column("payload_hash", String(64), nullable=False),
+    Column("status", String(32), nullable=False),
+    Column("error", Text, nullable=False, server_default=text("('')")),
+    _timestamp("received_at"),
+    _timestamp("processed_at", nullable=True),
+    UniqueConstraint("source", "event_id", name="uq_agent_event_inbox_source_event"),
+)
+Index("idx_agent_event_inbox_status", agent_event_inbox.c.status, agent_event_inbox.c.received_at)
+
+agent_investigation_links = Table(
+    "agent_investigation_links",
+    metadata,
+    _id("investigation_id"),
+    Column("project_id", String(128), nullable=False),
+    Column("root_event_id", String(255), nullable=False),
+    Column("external_run_id", String(255), nullable=True),
+    Column("revision", Integer, nullable=False),
+    Column("status", String(64), nullable=False),
+    Column("resolution", String(64), nullable=False),
+    Column("summary", Text, nullable=False),
+    Column("report_ref", String(1024), nullable=False),
+    Column("report_hash", String(64), nullable=False),
+    Column("run_refs", _large_json_text(), nullable=False, server_default=text("('[]')")),
+    Column("report", _large_json_text(), nullable=False, server_default=text("('{}')")),
+    _timestamp("created_at"),
+    _timestamp("updated_at"),
+)
+Index("idx_agent_investigation_run", agent_investigation_links.c.external_run_id, agent_investigation_links.c.updated_at)
+
 test_run_batches = Table(
     "test_run_batches",
     metadata,

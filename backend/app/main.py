@@ -90,8 +90,10 @@ from app.services.integrations import (
     IntegrationAuth,
     IntegrationCapabilities,
     IntegrationError,
+    IntegrationEventStore,
     IntegrationEvidenceService,
     IntegrationRunFacade,
+    InvestigationReportStore,
 )
 from app.services.integrations.auth import IntegrationAuthError
 from app.runtime_network import replay_bridge_control_plane_url, replay_bridge_ws_url
@@ -409,6 +411,8 @@ test_catalog_service = TestCatalogService(
     artifact_root=artifact_root,
     visual_inspection_service=visual_inspection_service,
 )
+integration_event_store = IntegrationEventStore(platform_database)
+test_catalog_service.terminal_result_sink = integration_event_store
 test_run_batch_service = TestRunBatchService(
     catalog_service=test_catalog_service,
     database=platform_database,
@@ -432,6 +436,7 @@ integration_evidence = IntegrationEvidenceService(
     test_catalog_service,
     artifact_storage,
 )
+integration_reports = InvestigationReportStore(platform_database)
 ci_pipeline_service = CiPipelineService(
     test_catalog_service,
     job_queue=execution_queue,
@@ -556,6 +561,7 @@ app.include_router(
         integration_capabilities,
         integration_runs,
         integration_evidence,
+        integration_reports,
     )
 )
 app.add_exception_handler(IntegrationError, integration_exception_response)

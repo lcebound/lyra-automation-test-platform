@@ -212,6 +212,7 @@ class TestCatalogService:
         node_registry: ExecutionNodeRegistry | None = None,
         artifact_root: Path | None = None,
         visual_inspection_service: Any | None = None,
+        terminal_result_sink: Any | None = None,
     ) -> None:
         self.adb_service = adb_service
         self.config = get_unreal_project_config()
@@ -220,6 +221,7 @@ class TestCatalogService:
         self.node_registry = node_registry
         self.artifact_root = artifact_root or Path(__file__).resolve().parents[3] / "data"
         self.visual_inspection_service = visual_inspection_service
+        self.terminal_result_sink = terminal_result_sink
         self.recording_service = recording_service or InputRecordingService(adb_service, self.config)
         self.automation_service = automation_service or AutomationService(self.config, adb_service)
         default_path = Path(__file__).resolve().parents[3] / "data" / "platform.db"
@@ -1154,7 +1156,7 @@ class TestCatalogService:
 
     def mark_run_canceled(self, run_id: str) -> None:
         with self._connect() as conn:
-            conn.execute(
+            updated = conn.execute(
                 """
                 UPDATE test_case_runs
                 SET status = 'canceled', finished_at = ?, result_summary = 'Test case run was canceled.'
@@ -1162,6 +1164,15 @@ class TestCatalogService:
                 """,
                 (self._now(), run_id),
             )
+            if updated.rowcount == 1 and self.terminal_result_sink is not None:
+                self.terminal_result_sink.capture_catalog_result(
+                    conn,
+                    run_id=run_id,
+                    status="canceled",
+                    result_summary="Test case run was canceled.",
+                    log_excerpt="",
+                    performance_summary={},
+                )
 
     def _execute_case_run(
         self,
@@ -3337,6 +3348,15 @@ class TestCatalogService:
                         sample.memory_mb,
                         sample.temperature_c,
                     ),
+                )
+            if self.terminal_result_sink is not None:
+                self.terminal_result_sink.capture_catalog_result(
+                    conn,
+                    run_id=run_id,
+                    status=status,
+                    result_summary=result_summary,
+                    log_excerpt=log_excerpt,
+                    performance_summary=performance_summary,
                 )
 
     def promote_performance_baseline(self, run_id: str) -> dict:
