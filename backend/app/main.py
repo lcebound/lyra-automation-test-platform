@@ -615,7 +615,12 @@ def get_platform_readiness():
 @app.get("/metrics", response_class=PlainTextResponse)
 def get_prometheus_metrics():
     return PlainTextResponse(
-        prometheus_metrics(execution_queue, execution_node_registry, artifact_storage),
+        prometheus_metrics(
+            execution_queue,
+            execution_node_registry,
+            artifact_storage,
+            platform_database,
+        ),
         media_type="text/plain; version=0.0.4; charset=utf-8",
     )
 

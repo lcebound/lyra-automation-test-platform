@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from app.database import Database
 from app.services.adb import AdbService
@@ -147,6 +148,37 @@ class GameTestIntegrationTests(unittest.TestCase):
         with self.assertRaises(IntegrationError) as raised:
             self.facade.get(accepted["run_ref"]["run_id"], "game-b", self.principal)
         self.assertEqual(raised.exception.code, "PERMISSION_DENIED")
+
+    def test_action_budget_and_agent_child_lineage_are_enforced_before_writes(self) -> None:
+        with self.assertRaises(IntegrationError) as budget_error:
+            self.facade.submit(
+                self.payload(constraints={"timeout_seconds": 600, "max_device_minutes": 5}),
+                self.principal,
+            )
+        self.assertEqual(budget_error.exception.code, "INVALID_ARGUMENT")
+
+        with self.assertRaises(IntegrationError) as lineage_error:
+            self.facade.submit(
+                self.payload(root_event_id=None, causation_id=None, investigation_depth=0),
+                self.principal,
+            )
+        self.assertEqual(lineage_error.exception.code, "INVALID_ARGUMENT")
+        with self.database.connect() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM integration_commands").fetchone()[0], 0)
+
+    def test_concurrent_quota_does_not_block_idempotent_reconciliation(self) -> None:
+        with patch.dict("os.environ", {"AGENT_MAX_CONCURRENT_RUNS": "1"}):
+            accepted = self.facade.submit(self.payload(), self.principal)
+            replay = self.facade.submit(self.payload(), self.principal)
+            self.assertEqual(replay["run_ref"], accepted["run_ref"])
+            self.assertTrue(replay["idempotent_replay"])
+            with self.assertRaises(IntegrationError) as quota_error:
+                self.facade.submit(
+                    self.payload(action_id="act-2", idempotency_key="inv-1/act-2", causation_id="act-2"),
+                    self.principal,
+                )
+        self.assertEqual(quota_error.exception.code, "RATE_LIMITED")
+        self.assertTrue(quota_error.exception.retryable)
 
 
 if __name__ == "__main__":

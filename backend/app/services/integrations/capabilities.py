@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from app.services.automation import AutomationService
@@ -57,7 +58,21 @@ class IntegrationCapabilities:
                     "cancellation": "cooperative",
                     "supports_action_lookup": True,
                     "evidence_types": ["test_report", "log", "metrics", "trace", "screenshot"],
-                    "extensions": {"capture_profile_ids": ["standard", "frame_csv", "none"]},
+                    "estimated_cost": {"device_minutes": 10},
+                    "extensions": {
+                        "capture_profile_ids": ["standard", "frame_csv", "none"],
+                        "limits": {
+                            "max_timeout_seconds": self._env_int("AGENT_MAX_ACTION_TIMEOUT_SECONDS", 3600),
+                            "max_device_minutes": self._env_int("AGENT_MAX_DEVICE_MINUTES_PER_ACTION", 60),
+                            "max_investigation_depth": self._env_int("AGENT_MAX_INVESTIGATION_DEPTH", 4),
+                            "max_concurrent_runs": self._env_int("AGENT_MAX_CONCURRENT_RUNS", 4),
+                        },
+                        "allowed_resource_pools": [
+                            value.strip()
+                            for value in os.getenv("AGENT_ALLOWED_RESOURCE_POOLS", "").split(",")
+                            if value.strip()
+                        ],
+                    },
                 }
             ],
         }
@@ -129,3 +144,10 @@ class IntegrationCapabilities:
                 }
             )
         return {"items": items, "total": len(items)}
+
+    @staticmethod
+    def _env_int(name: str, default: int) -> int:
+        try:
+            return int(os.getenv(name, str(default)))
+        except ValueError:
+            return default

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import uuid
 from datetime import datetime, timezone
@@ -94,6 +95,8 @@ class IntegrationRunFacade:
                         status_code=409,
                         action_id=request.action_id,
                     )
+
+                self._assert_admission(conn, request, principal)
 
                 command_id = str(uuid.uuid4())
                 now = self._now()
@@ -343,6 +346,94 @@ class IntegrationRunFacade:
             performance_tool=capture_tools[capture],
             install_policy="never",
         )
+
+    def _assert_admission(
+        self,
+        conn: DatabaseConnection,
+        request: RunSubmit,
+        principal: IntegrationPrincipal,
+    ) -> None:
+        max_timeout = self._bounded_env_int("AGENT_MAX_ACTION_TIMEOUT_SECONDS", 3600, 1, 21600)
+        if request.constraints.timeout_seconds > max_timeout:
+            raise IntegrationError(
+                "INVALID_ARGUMENT",
+                f"Requested timeout exceeds the platform limit of {max_timeout} seconds",
+                status_code=422,
+                action_id=request.action_id,
+            )
+        required_minutes = max(1, math.ceil(request.constraints.timeout_seconds / 60))
+        max_minutes = self._bounded_env_int("AGENT_MAX_DEVICE_MINUTES_PER_ACTION", 60, 1, 1440)
+        requested_minutes = request.constraints.max_device_minutes
+        if requested_minutes is not None and required_minutes > requested_minutes:
+            raise IntegrationError(
+                "INVALID_ARGUMENT",
+                "The timeout cannot fit within max_device_minutes",
+                status_code=422,
+                action_id=request.action_id,
+            )
+        if required_minutes > max_minutes:
+            raise IntegrationError(
+                "PERMISSION_DENIED",
+                f"Action would exceed the platform limit of {max_minutes} device minutes",
+                status_code=403,
+                action_id=request.action_id,
+            )
+        max_depth = self._bounded_env_int("AGENT_MAX_INVESTIGATION_DEPTH", 4, 0, 32)
+        if request.investigation_depth > max_depth:
+            raise IntegrationError(
+                "PERMISSION_DENIED",
+                f"Investigation depth exceeds the platform limit of {max_depth}",
+                status_code=403,
+                action_id=request.action_id,
+            )
+        if request.origin == "agent" and request.investigation_id:
+            if not request.root_event_id or not request.causation_id or request.investigation_depth < 1:
+                raise IntegrationError(
+                    "INVALID_ARGUMENT",
+                    "Agent investigation child runs require root_event_id, causation_id, and depth >= 1",
+                    status_code=422,
+                    action_id=request.action_id,
+                )
+        allowed_pools = {
+            value.strip()
+            for value in os.getenv("AGENT_ALLOWED_RESOURCE_POOLS", "").split(",")
+            if value.strip()
+        }
+        resource_pool = request.target_selector.resource_pool
+        if allowed_pools and resource_pool and resource_pool not in allowed_pools:
+            raise IntegrationError(
+                "PERMISSION_DENIED",
+                "The requested resource pool is not authorized for this integration",
+                status_code=403,
+                action_id=request.action_id,
+            )
+        max_concurrent = self._bounded_env_int("AGENT_MAX_CONCURRENT_RUNS", 4, 1, 100)
+        active = conn.execute(
+            """
+            SELECT COUNT(*) FROM integration_runs ir
+            JOIN test_case_runs tr ON ir.native_kind = 'test_case' AND ir.native_id = tr.id
+            WHERE ir.service_principal = ? AND ir.project_id = ?
+              AND tr.status IN ('queued', 'running')
+            """,
+            (principal.principal_id, request.project_id),
+        ).fetchone()
+        if active is not None and int(active[0] or 0) >= max_concurrent:
+            raise IntegrationError(
+                "RATE_LIMITED",
+                "The integration has reached its concurrent run quota",
+                status_code=429,
+                retryable=True,
+                retry_after_ms=5000,
+                action_id=request.action_id,
+            )
+
+    @staticmethod
+    def _bounded_env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+        try:
+            value = int(os.getenv(name, str(default)))
+        except ValueError:
+            value = default
+        return max(minimum, min(value, maximum))
 
     def _get_mapping(
         self, external_run_id: str, project_id: str, principal: IntegrationPrincipal

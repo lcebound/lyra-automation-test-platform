@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from datetime import datetime, timezone
 from typing import Any
 
 from app.database import Database, database_health
@@ -56,6 +57,7 @@ def prometheus_metrics(
     queue: PersistentExecutionQueue,
     registry: ExecutionNodeRegistry,
     artifacts: ArtifactStorage,
+    database: Database | None = None,
 ) -> str:
     queue_stats = queue.stats()
     nodes = registry.list_nodes()
@@ -154,7 +156,64 @@ def prometheus_metrics(
             f"lyra_artifact_used_bytes {int(artifact_health['used_bytes'])}",
         ]
     )
+    if database is not None:
+        lines.extend(_integration_metrics(database))
     return "\n".join(lines) + "\n" + runtime_metrics.render()
+
+
+def _integration_metrics(database: Database) -> list[str]:
+    lines = [
+        "# HELP lyra_agent_trigger_jobs Integration trigger jobs by durable state.",
+        "# TYPE lyra_agent_trigger_jobs gauge",
+    ]
+    with database.connect() as connection:
+        trigger_rows = connection.execute(
+            "SELECT status, COUNT(*) AS total FROM agent_trigger_jobs GROUP BY status"
+        ).fetchall()
+        outbox_rows = connection.execute(
+            "SELECT status, COUNT(*) AS total FROM agent_event_outbox GROUP BY status"
+        ).fetchall()
+        inbox_rows = connection.execute(
+            "SELECT status, COUNT(*) AS total FROM agent_event_inbox GROUP BY status"
+        ).fetchall()
+        investigation_rows = connection.execute(
+            "SELECT status, COUNT(*) AS total FROM agent_investigation_links GROUP BY status"
+        ).fetchall()
+        oldest = connection.execute(
+            "SELECT MIN(created_at) AS oldest FROM agent_event_outbox "
+            "WHERE status IN ('pending', 'retry', 'publishing')"
+        ).fetchone()
+    for row in trigger_rows:
+        lines.append(f'lyra_agent_trigger_jobs{{status="{_label(str(row["status"]))}"}} {int(row["total"])}')
+    lines.extend([
+        "# HELP lyra_agent_outbox_events Integration outbox events by durable state.",
+        "# TYPE lyra_agent_outbox_events gauge",
+    ])
+    for row in outbox_rows:
+        lines.append(f'lyra_agent_outbox_events{{status="{_label(str(row["status"]))}"}} {int(row["total"])}')
+    oldest_age = 0.0
+    if oldest and oldest["oldest"]:
+        try:
+            created = datetime.fromisoformat(str(oldest["oldest"]).replace("Z", "+00:00"))
+            oldest_age = max(0.0, (datetime.now(timezone.utc) - created).total_seconds())
+        except ValueError:
+            oldest_age = 0.0
+    lines.extend([
+        "# HELP lyra_agent_outbox_oldest_age_seconds Age of the oldest unpublished Agent event.",
+        "# TYPE lyra_agent_outbox_oldest_age_seconds gauge",
+        f"lyra_agent_outbox_oldest_age_seconds {oldest_age:.6f}",
+        "# HELP lyra_agent_inbox_events Agent report inbox messages by processing state.",
+        "# TYPE lyra_agent_inbox_events gauge",
+    ])
+    for row in inbox_rows:
+        lines.append(f'lyra_agent_inbox_events{{status="{_label(str(row["status"]))}"}} {int(row["total"])}')
+    lines.extend([
+        "# HELP lyra_agent_investigations Agent investigation projections by state.",
+        "# TYPE lyra_agent_investigations gauge",
+    ])
+    for row in investigation_rows:
+        lines.append(f'lyra_agent_investigations{{status="{_label(str(row["status"]))}"}} {int(row["total"])}')
+    return lines
 
 
 def _label(value: str) -> str:

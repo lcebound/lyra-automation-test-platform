@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import time
+import threading
 from pathlib import Path
 
 from app.database import Database
@@ -51,9 +52,18 @@ class RabbitMqReportConsumer:
         connection = pika.BlockingConnection(pika.URLParameters(self.broker_url))
         channel = connection.channel()
         exchange = "game_test.events.v1"
+        dead_exchange = "game_test.dead.v1"
         queue = f"platform.{platform_id()}.agent-reports.v1"
         channel.exchange_declare(exchange=exchange, exchange_type="topic", durable=True)
-        channel.queue_declare(queue=queue, durable=True, arguments={"x-queue-type": "quorum"})
+        channel.exchange_declare(exchange=dead_exchange, exchange_type="topic", durable=True)
+        channel.queue_declare(
+            queue=queue,
+            durable=True,
+            arguments={"x-queue-type": "quorum", "x-dead-letter-exchange": dead_exchange},
+        )
+        dead_queue = f"{queue}.dead"
+        channel.queue_declare(queue=dead_queue, durable=True, arguments={"x-queue-type": "quorum"})
+        channel.queue_bind(queue=dead_queue, exchange=dead_exchange, routing_key="#")
         channel.queue_bind(queue=queue, exchange=exchange, routing_key=f"investigation.updated.{platform_id()}")
         channel.queue_bind(queue=queue, exchange=exchange, routing_key=f"investigation.completed.{platform_id()}")
         channel.basic_qos(prefetch_count=10)
@@ -78,6 +88,15 @@ class RabbitMqReportConsumer:
             connection.close()
 
 
+def consume_reports_forever(database: Database, broker_url: str) -> None:
+    while True:
+        try:
+            RabbitMqReportConsumer(database, broker_url).run_forever()
+        except Exception:
+            LOGGER.exception("Report consumer disconnected; retrying with backoff")
+            time.sleep(5.0)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Process game-test trigger jobs and reliable events")
     parser.add_argument("--once", action="store_true", help="Process at most one trigger and one outbox event")
@@ -93,6 +112,13 @@ def main() -> int:
     if args.drain:
         LOGGER.info("Drained %d integration work items", worker.drain())
         return 0
+    if worker.broker_url:
+        threading.Thread(
+            target=consume_reports_forever,
+            args=(database, worker.broker_url),
+            name="agent-report-consumer",
+            daemon=True,
+        ).start()
     while True:
         if not worker.run_once():
             time.sleep(1.0)
