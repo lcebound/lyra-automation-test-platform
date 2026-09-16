@@ -124,6 +124,10 @@ class SchemaMigrationTests(unittest.TestCase):
             self.assertIn("visual_inspection_results", tables)
             self.assertIn("visual_baselines", tables)
             self.assertIn("visual_baseline_audit", tables)
+            self.assertIn("integration_runs", tables)
+            self.assertIn("integration_commands", tables)
+            self.assertIn("integration_result_snapshots", tables)
+            self.assertIn("integration_artifacts", tables)
             task_columns = {column["name"] for column in inspect(database.engine).get_columns("agent_orchestrator_tasks")}
             self.assertIn("version", task_columns)
             job_columns = {
@@ -189,6 +193,7 @@ class SchemaMigrationTests(unittest.TestCase):
                     "20260908_001_visual_baseline_identity",
                     "20260909_001_chaos_experiment_library",
                     "20260909_002_chaos_regression_and_recovery",
+                    "20260916_001_game_test_integration_domain",
                 ],
             )
 

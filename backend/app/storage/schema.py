@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from sqlalchemy import (
+    BigInteger,
     Column,
     Float,
     ForeignKey,
@@ -115,6 +116,103 @@ test_case_runs = Table(
     Column("performance_summary", _large_json_text(), nullable=False, server_default=text("('{}')")),
 )
 Index("idx_test_case_runs_started", test_case_runs.c.started_at)
+
+
+# Public game-test integration records.  These tables deliberately keep the
+# external contract separate from the platform's native run tables so callers
+# never need to infer a backend from an identifier shape.
+integration_runs = Table(
+    "integration_runs",
+    metadata,
+    _id("external_run_id"),
+    Column("provider_id", String(128), nullable=False),
+    Column("service_principal", String(128), nullable=False),
+    Column("project_id", String(128), nullable=False),
+    Column("action_id", String(255), nullable=False),
+    Column("native_kind", String(64), nullable=False),
+    Column("native_id", String(255), nullable=False),
+    Column("execution_job_ids", Text, nullable=False, server_default=text("('[]')")),
+    Column("origin", String(64), nullable=False),
+    Column("investigation_id", String(255), nullable=True),
+    Column("root_event_id", String(255), nullable=True),
+    Column("causation_id", String(255), nullable=True),
+    Column("investigation_depth", Integer, nullable=False, server_default=text("0")),
+    Column("context_snapshot", _large_json_text(), nullable=False, server_default=text("('{}')")),
+    Column("normalization_version", String(32), nullable=False, server_default=text("'1.0'")),
+    _timestamp("created_at"),
+    _timestamp("updated_at"),
+    UniqueConstraint(
+        "service_principal", "project_id", "action_id", name="uq_integration_run_action"
+    ),
+    UniqueConstraint(
+        "provider_id", "project_id", "native_kind", "native_id",
+        name="uq_integration_run_native",
+    ),
+)
+Index("idx_integration_runs_project", integration_runs.c.project_id, integration_runs.c.created_at)
+
+integration_commands = Table(
+    "integration_commands",
+    metadata,
+    _id(),
+    Column("service_principal", String(128), nullable=False),
+    Column("project_id", String(128), nullable=False),
+    Column("idempotency_key", String(512), nullable=False),
+    Column("request_hash", String(64), nullable=False),
+    Column("action_id", String(255), nullable=False),
+    Column("status", String(64), nullable=False),
+    Column("response", _large_json_text(), nullable=False, server_default=text("('{}')")),
+    Column("error", _large_json_text(), nullable=False, server_default=text("('{}')")),
+    _timestamp("created_at"),
+    _timestamp("updated_at"),
+    UniqueConstraint(
+        "service_principal", "project_id", "idempotency_key",
+        name="uq_integration_command_idempotency",
+    ),
+)
+Index("idx_integration_commands_status", integration_commands.c.status, integration_commands.c.updated_at)
+
+integration_result_snapshots = Table(
+    "integration_result_snapshots",
+    metadata,
+    _id(),
+    Column("external_run_id", String(255), nullable=False),
+    Column("revision", Integer, nullable=False),
+    Column("result_hash", String(64), nullable=False),
+    Column("result", _large_json_text(), nullable=False),
+    _timestamp("snapshotted_at"),
+    UniqueConstraint("external_run_id", "revision", name="uq_integration_result_revision"),
+)
+Index(
+    "idx_integration_result_run",
+    integration_result_snapshots.c.external_run_id,
+    integration_result_snapshots.c.revision,
+)
+
+integration_artifacts = Table(
+    "integration_artifacts",
+    metadata,
+    _id("artifact_id"),
+    Column("external_run_id", String(255), nullable=False),
+    Column("project_id", String(128), nullable=False),
+    Column("kind", String(64), nullable=False),
+    Column("mime_type", String(255), nullable=False),
+    Column("size_bytes", BigInteger, nullable=False),
+    Column("sha256", String(64), nullable=False),
+    Column("storage_key", String(512), nullable=False),
+    Column("availability", String(32), nullable=False),
+    Column("producer", String(255), nullable=False),
+    Column("producer_version", String(64), nullable=False),
+    Column("redacted", Integer, nullable=False, server_default=text("0")),
+    Column("source", _large_json_text(), nullable=False, server_default=text("('{}')")),
+    _timestamp("captured_at"),
+    _timestamp("expires_at", nullable=True),
+    _timestamp("created_at"),
+    _timestamp("updated_at"),
+    UniqueConstraint("external_run_id", "storage_key", name="uq_integration_artifact_storage"),
+)
+Index("idx_integration_artifacts_run", integration_artifacts.c.external_run_id, integration_artifacts.c.kind)
+Index("idx_integration_artifacts_expiry", integration_artifacts.c.expires_at)
 
 test_run_batches = Table(
     "test_run_batches",

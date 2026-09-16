@@ -1,0 +1,20 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lyra-platform-mcp"
+version = "0.1.0"
+description = "MCP adapter for the Lyra game test platform integration API"
+requires-python = ">=3.12"
+dependencies = [
+  "httpx==0.28.1",
+  "mcp==2.2.0",
+  "pydantic==2.13.5",
+]
+
+[project.scripts]
+lyra-platform-mcp = "platform_mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/platform_mcp"]

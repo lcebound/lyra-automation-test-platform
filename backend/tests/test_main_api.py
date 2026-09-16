@@ -62,6 +62,59 @@ class MainApiTests(unittest.TestCase):
         self.assertIn("/api/ready", paths)
         self.assertIn("/metrics", paths)
         self.assertIn("/api/execution/jobs/{job_id}/assign", paths)
+        self.assertIn("/api/integrations/v1/capabilities", paths)
+        self.assertIn("/api/integrations/v1/runs", paths)
+        self.assertIn("/api/integrations/v1/runs/{external_run_id}/evidence", paths)
+
+    def test_game_test_integration_submit_replay_lookup_and_cancel(self) -> None:
+        capabilities = self.client.get(
+            "/api/integrations/v1/capabilities", params={"project_id": "default"}
+        )
+        self.assertEqual(capabilities.status_code, 200, capabilities.text)
+        self.assertEqual(capabilities.json()["capabilities"][0]["capability_id"], "test.run")
+
+        cases = self.client.get(
+            "/api/integrations/v1/tests",
+            params={"project_id": "default", "target_kind": "android"},
+        ).json()["items"]
+        selected = next(item for item in cases if item["status"] == "ready")
+        request = {
+            "project_id": "default",
+            "action_id": "api-integration-action",
+            "idempotency_key": "api-integration/action-1",
+            "test_ref": selected["test_ref"],
+            "target_selector": {"target_kind": "android", "target_id": "api-device"},
+            "parameters": {"capture_profile": "none"},
+        }
+        created = self.client.post("/api/integrations/v1/runs", json=request)
+        replay = self.client.post("/api/integrations/v1/runs", json=request)
+        self.assertEqual(created.status_code, 202, created.text)
+        self.assertEqual(replay.status_code, 202, replay.text)
+        self.assertFalse(created.json()["idempotent_replay"])
+        self.assertTrue(replay.json()["idempotent_replay"])
+        self.assertEqual(created.json()["run_ref"], replay.json()["run_ref"])
+
+        external_run_id = created.json()["run_ref"]["run_id"]
+        lookup = self.client.get(
+            "/api/integrations/v1/runs/by-action/api-integration-action",
+            params={"project_id": "default"},
+        )
+        self.assertEqual(lookup.status_code, 200, lookup.text)
+        self.assertEqual(lookup.json()["run_ref"]["run_id"], external_run_id)
+
+        denied = self.client.get(
+            f"/api/integrations/v1/runs/{external_run_id}",
+            params={"project_id": "other-project"},
+        )
+        self.assertEqual(denied.status_code, 403, denied.text)
+        self.assertEqual(denied.json()["error"]["code"], "PERMISSION_DENIED")
+
+        canceled = self.client.post(
+            f"/api/integrations/v1/runs/{external_run_id}/cancel",
+            params={"project_id": "default"},
+        )
+        self.assertEqual(canceled.status_code, 200, canceled.text)
+        self.assertEqual(canceled.json()["execution_status"], "canceled")
 
     def test_readiness_and_prometheus_metrics_are_available(self) -> None:
         readiness = self.client.get("/api/ready")

@@ -23,6 +23,11 @@ from app.api.test_design import create_test_design_router
 from app.api.run_batches import create_run_batch_router
 from app.api.load_testing import create_load_node_router, create_load_testing_router
 from app.api.visual_inspection import create_visual_inspection_router
+from app.api.integrations import (
+    create_integration_router,
+    integration_auth_exception_response,
+    integration_exception_response,
+)
 from app.security import matches_any_api_token, record_audit_event, supplied_api_token
 from app.database import Database, database_health
 from app.services.adb import AdbService
@@ -81,6 +86,14 @@ from app.services.unreal import UnrealProjectService
 from app.services.visual_inspection import VisualInspectionService
 from app.services.load_testing.service import LoadTestingService
 from app.services.load_testing.server_metrics import HttpJsonServerMetricsProvider
+from app.services.integrations import (
+    IntegrationAuth,
+    IntegrationCapabilities,
+    IntegrationError,
+    IntegrationEvidenceService,
+    IntegrationRunFacade,
+)
+from app.services.integrations.auth import IntegrationAuthError
 from app.runtime_network import replay_bridge_control_plane_url, replay_bridge_ws_url
 
 
@@ -197,6 +210,21 @@ async def require_api_token(request: Request, call_next):
                     "status_code": response.status_code,
                     "client": request.client.host if request.client else "unknown",
                     "role": "load_node",
+                },
+            )
+        return response
+    if request.url.path.startswith("/api/integrations/v1/"):
+        response = await call_next(request)
+        if request.method not in {"GET", "HEAD", "OPTIONS"}:
+            record_audit_event(
+                platform_database,
+                configured_audit_log_path(),
+                {
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status_code": response.status_code,
+                    "client": request.client.host if request.client else "unknown",
+                    "role": "game_test_integration",
                 },
             )
         return response
@@ -386,6 +414,24 @@ test_run_batch_service = TestRunBatchService(
     database=platform_database,
     job_queue=execution_queue,
 )
+integration_auth = IntegrationAuth()
+integration_capabilities = IntegrationCapabilities(
+    test_catalog_service,
+    automation_service,
+    execution_node_registry,
+    provider_id=os.getenv("AGENT_PLATFORM_ID", "platform-local").strip() or "platform-local",
+)
+integration_runs = IntegrationRunFacade(
+    platform_database,
+    test_catalog_service,
+    execution_queue,
+    provider_id=os.getenv("AGENT_PLATFORM_ID", "platform-local").strip() or "platform-local",
+)
+integration_evidence = IntegrationEvidenceService(
+    platform_database,
+    test_catalog_service,
+    artifact_storage,
+)
 ci_pipeline_service = CiPipelineService(
     test_catalog_service,
     job_queue=execution_queue,
@@ -504,6 +550,16 @@ app.include_router(create_run_batch_router(test_run_batch_service))
 app.include_router(create_load_testing_router(load_testing_service))
 app.include_router(create_load_node_router(load_testing_service))
 app.include_router(create_visual_inspection_router(visual_inspection_service))
+app.include_router(
+    create_integration_router(
+        integration_auth,
+        integration_capabilities,
+        integration_runs,
+        integration_evidence,
+    )
+)
+app.add_exception_handler(IntegrationError, integration_exception_response)
+app.add_exception_handler(IntegrationAuthError, integration_auth_exception_response)
 
 
 @app.post("/api/perf/batch", status_code=202)

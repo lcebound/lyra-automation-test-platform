@@ -71,77 +71,116 @@ class PersistentExecutionQueue:
         priority: int = 50,
         max_attempts: int = 1,
         required_resources: list[tuple[str, str]] | None = None,
+        connection: DatabaseConnection | None = None,
     ) -> dict[str, Any]:
         if not kind.strip():
             raise ValueError("Execution job kind is required")
         if not job_key.strip():
             raise ValueError("Execution job key is required")
+        if connection is not None:
+            return self._enqueue_in_transaction(
+                connection,
+                kind,
+                payload,
+                job_key=job_key,
+                target_platform=target_platform,
+                target_id=target_id,
+                priority=priority,
+                max_attempts=max_attempts,
+                required_resources=required_resources,
+            )
+        try:
+            with self.database.connect() as conn:
+                return self._enqueue_in_transaction(
+                    conn,
+                    kind,
+                    payload,
+                    job_key=job_key,
+                    target_platform=target_platform,
+                    target_id=target_id,
+                    priority=priority,
+                    max_attempts=max_attempts,
+                    required_resources=required_resources,
+                )
+        except IntegrityError:
+            existing = self.get_by_key(job_key)
+            if existing is None:
+                raise
+            return {**existing, "idempotent_replay": True}
+
+    def _enqueue_in_transaction(
+        self,
+        conn: DatabaseConnection,
+        kind: str,
+        payload: dict[str, Any],
+        *,
+        job_key: str,
+        target_platform: str,
+        target_id: str,
+        priority: int,
+        max_attempts: int,
+        required_resources: list[tuple[str, str]] | None,
+    ) -> dict[str, Any]:
+        """Create a queue job using a caller-owned business transaction."""
         resource_id = target_resource_id(target_platform, target_id)
         resource_ids = {resource_id}
         for platform, identifier in required_resources or []:
             resource_ids.add(target_resource_id(platform, identifier))
         job_id = str(uuid.uuid4())
         now = self._now()
-        try:
-            with self.database.connect() as conn:
-                assigned_node_id, scheduler_reason, assignment_policy = self._resolve_assignment(
-                    conn,
-                    resource_ids,
-                    target_platform=target_platform,
-                    target_id=target_id,
-                )
-                resource_ids = {
-                    node_scoped_resource_id(item, assigned_node_id) for item in resource_ids
-                }
-                resource_id = node_scoped_resource_id(resource_id, assigned_node_id)
-                conn.execute(
-                    """
-                    INSERT INTO execution_jobs (
-                      id, job_key, kind, target_platform, target_id,
-                      requested_target_id, assignment_policy, request_id, trace_id, payload,
-                      status, priority, attempt, max_attempts, lease_owner,
-                      assigned_node_id, fencing_token, available_at,
-                      lease_expires_at, heartbeat_at, cancel_requested, result,
-                      error, failure_class, scheduler_reason,
-                      created_at, updated_at, started_at, finished_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, '', ?,
-                              0, NULL, NULL, NULL, 0, '{}', '', '', ?, ?, ?, NULL, NULL)
-                    """,
-                    (
-                        job_id,
-                        job_key,
-                        kind.strip(),
-                        target_platform.strip().lower(),
-                        resource_id,
-                        target_id.strip(),
-                        assignment_policy,
-                        request_id_var.get(),
-                        trace_id_var.get(),
-                        json.dumps(payload, ensure_ascii=False),
-                        max(0, min(int(priority), 100)),
-                        max(1, int(max_attempts)),
-                        assigned_node_id,
-                        scheduler_reason,
-                        now,
-                        now,
-                    ),
-                )
-                for required_id in sorted(resource_ids):
-                    conn.execute(
-                        """
-                        INSERT INTO execution_job_resources (job_id, target_id)
-                        VALUES (?, ?)
-                        """,
-                        (job_id, required_id),
-                    )
-        except IntegrityError:
-            existing = self.get_by_key(job_key)
-            if existing is None:
-                raise
-            return {**existing, "idempotent_replay": True}
-        job = self.get(job_id)
-        assert job is not None
-        return job
+        assigned_node_id, scheduler_reason, assignment_policy = self._resolve_assignment(
+            conn,
+            resource_ids,
+            target_platform=target_platform,
+            target_id=target_id,
+        )
+        resource_ids = {
+            node_scoped_resource_id(item, assigned_node_id) for item in resource_ids
+        }
+        resource_id = node_scoped_resource_id(resource_id, assigned_node_id)
+        conn.execute(
+            """
+            INSERT INTO execution_jobs (
+              id, job_key, kind, target_platform, target_id,
+              requested_target_id, assignment_policy, request_id, trace_id, payload,
+              status, priority, attempt, max_attempts, lease_owner,
+              assigned_node_id, fencing_token, available_at,
+              lease_expires_at, heartbeat_at, cancel_requested, result,
+              error, failure_class, scheduler_reason,
+              created_at, updated_at, started_at, finished_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, '', ?,
+                      0, NULL, NULL, NULL, 0, '{}', '', '', ?, ?, ?, NULL, NULL)
+            """,
+            (
+                job_id,
+                job_key,
+                kind.strip(),
+                target_platform.strip().lower(),
+                resource_id,
+                target_id.strip(),
+                assignment_policy,
+                request_id_var.get(),
+                trace_id_var.get(),
+                json.dumps(payload, ensure_ascii=False),
+                max(0, min(int(priority), 100)),
+                max(1, int(max_attempts)),
+                assigned_node_id,
+                scheduler_reason,
+                now,
+                now,
+            ),
+        )
+        for required_id in sorted(resource_ids):
+            conn.execute(
+                """
+                INSERT INTO execution_job_resources (job_id, target_id)
+                VALUES (?, ?)
+                """,
+                (job_id, required_id),
+            )
+        row = conn.execute("SELECT * FROM execution_jobs WHERE id = ?", (job_id,)).fetchone()
+        assert row is not None
+        return self._job_from_row(row)
 
     def get(self, job_id: str) -> dict[str, Any] | None:
         with self.database.connect() as conn:

@@ -23,6 +23,10 @@ from app.storage.schema import (
     execution_resource_claims,
     execution_resource_leases,
     devices,
+    integration_artifacts,
+    integration_commands,
+    integration_result_snapshots,
+    integration_runs,
     worker_nodes,
     performance_ingest_batches,
     performance_fault_plans,
@@ -365,6 +369,18 @@ def _add_visual_baseline_identity(connection: Connection) -> None:
         index.create(connection, checkfirst=True)
 
 
+def _create_game_test_integration_domain(connection: Connection) -> None:
+    for table in (
+        integration_runs,
+        integration_commands,
+        integration_result_snapshots,
+        integration_artifacts,
+    ):
+        table.create(connection, checkfirst=True)
+        for index in table.indexes:
+            index.create(connection, checkfirst=True)
+
+
 MIGRATIONS: tuple[tuple[str, Migration], ...] = (
     ("20260722_001_persistent_execution_queue", _create_persistent_execution_queue),
     ("20260803_001_performance_ingest", _create_performance_ingest),
@@ -385,6 +401,7 @@ MIGRATIONS: tuple[tuple[str, Migration], ...] = (
     ("20260908_001_visual_baseline_identity", _add_visual_baseline_identity),
     ("20260909_001_chaos_experiment_library", _create_chaos_experiment_library),
     ("20260909_002_chaos_regression_and_recovery", _create_chaos_regression_and_recovery),
+    ("20260916_001_game_test_integration_domain", _create_game_test_integration_domain),
 )
 
 
@@ -393,6 +410,11 @@ def apply_schema_migrations(engine: Engine) -> list[str]:
     applied_now: list[str] = []
     with schema_migration_connection(engine) as connection:
         schema_migrations.create(connection, checkfirst=True)
+        # A pristine database has no legacy base tables yet.  Additive
+        # migrations may inspect or alter those tables, so materialize the
+        # current compatible schema before replaying the migration ledger.
+        # Existing databases are unaffected because create_all is idempotent.
+        metadata.create_all(connection, checkfirst=True)
         connection.commit()
         for version, migration in MIGRATIONS:
             with connection.begin():

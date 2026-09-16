@@ -598,11 +598,17 @@ class TestCatalogService:
         assert case is not None
         return case
 
-    def run_case(self, case_id: str, payload: TestCaseRunCreate) -> dict:
+    def run_case(
+        self,
+        case_id: str,
+        payload: TestCaseRunCreate,
+        *,
+        connection: DatabaseConnection | None = None,
+    ) -> dict:
         case = self.get_case(case_id)
         if case is None:
             raise KeyError(case_id)
-        return self._start_case_run(case, payload)
+        return self._start_case_run(case, payload, connection=connection)
 
     def run_cqtest_group(
         self,
@@ -851,7 +857,13 @@ class TestCatalogService:
             "runs": runs,
         }
 
-    def _start_case_run(self, case: dict, payload: TestCaseRunCreate) -> dict:
+    def _start_case_run(
+        self,
+        case: dict,
+        payload: TestCaseRunCreate,
+        *,
+        connection: DatabaseConnection | None = None,
+    ) -> dict:
         if case["status"] != "ready":
             raise ValueError(f"Test case is not ready to run: {case['id']} status={case['status']}")
 
@@ -905,6 +917,7 @@ class TestCatalogService:
                 payload,
                 skip_reason,
                 assumption_failed=bool(payload.assumption_failure_reason),
+                connection=connection,
             )
 
         if payload.target_platform == "android":
@@ -961,7 +974,8 @@ class TestCatalogService:
                     },
                     ensure_ascii=False,
                 ),
-            }
+            },
+            connection=connection,
         )
 
         if self.job_queue:
@@ -975,6 +989,7 @@ class TestCatalogService:
                 job_key=f"test-case-run:{run_id}",
                 target_platform=payload.target_platform,
                 target_id=payload.device_id,
+                connection=connection,
             )
         else:
             threading.Thread(
@@ -982,7 +997,17 @@ class TestCatalogService:
                 args=(run_id, case, payload),
                 daemon=True,
             ).start()
-        run = self.get_run(run_id)
+        if connection is not None:
+            row = connection.execute(
+                "SELECT * FROM test_case_runs WHERE id = ?", (run_id,)
+            ).fetchone()
+            run = (
+                self._standardize_run_performance_summary(self._run_from_row(row))
+                if row is not None
+                else None
+            )
+        else:
+            run = self.get_run(run_id)
         assert run is not None
         return run
 
@@ -1025,6 +1050,8 @@ class TestCatalogService:
         payload: TestCaseRunCreate,
         skip_reason: str,
         assumption_failed: bool,
+        *,
+        connection: DatabaseConnection | None = None,
     ) -> dict:
         run_id = str(uuid.uuid4())
         now = self._now()
@@ -1051,9 +1078,20 @@ class TestCatalogService:
                     },
                     ensure_ascii=False,
                 ),
-            }
+            },
+            connection=connection,
         )
-        run = self.get_run(run_id)
+        if connection is not None:
+            row = connection.execute(
+                "SELECT * FROM test_case_runs WHERE id = ?", (run_id,)
+            ).fetchone()
+            run = (
+                self._standardize_run_performance_summary(self._run_from_row(row))
+                if row is not None
+                else None
+            )
+        else:
+            run = self.get_run(run_id)
         assert run is not None
         return run
 
@@ -2846,8 +2884,13 @@ class TestCatalogService:
             return "functional"
         return "uncategorized"
 
-    def _insert_run(self, run: dict) -> None:
-        with self._connect() as conn:
+    def _insert_run(
+        self,
+        run: dict,
+        *,
+        connection: DatabaseConnection | None = None,
+    ) -> None:
+        def insert(conn: DatabaseConnection) -> None:
             conn.execute(
                 """
                 INSERT INTO test_case_runs (
@@ -2872,6 +2915,12 @@ class TestCatalogService:
                     run.get("performance_summary", "{}"),
                 ),
             )
+
+        if connection is not None:
+            insert(connection)
+            return
+        with self._connect() as conn:
+            insert(conn)
 
     def _capture_performance(self, payload: TestCaseRunCreate) -> list[PerformanceSample]:
         if payload.target_platform == "android":
