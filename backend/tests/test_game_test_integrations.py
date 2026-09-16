@@ -133,13 +133,20 @@ class GameTestIntegrationTests(unittest.TestCase):
         self.assertEqual(failed["revision"], 2)
         self.assertEqual(failed["findings"][0]["kind"], "test_failure")
 
-        manifest = self.evidence.list(run_id, "game-a", self.principal)
+        with patch.dict("os.environ", {"AGENT_INTEGRATION_ENABLED": "true"}):
+            manifest = self.evidence.list(run_id, "game-a", self.principal)
         log = next(item for item in manifest["items"] if item["kind"] == "log")
         content, metadata = self.evidence.read(
             log["artifact_id"], "game-a", self.principal, offset=0, limit=100
         )
         self.assertIn(b"health=100", content)
         self.assertEqual(metadata["sha256"], log["hash"]["value"])
+        with self.database.connect() as connection:
+            event = connection.execute(
+                "SELECT event_type, payload FROM agent_event_outbox WHERE event_type = 'game_test.evidence.updated'"
+            ).fetchone()
+        self.assertIsNotNone(event)
+        self.assertIn(log["artifact_id"], event["payload"])
 
     def test_action_lookup_and_project_boundary(self) -> None:
         accepted = self.facade.submit(self.payload(), self.principal)

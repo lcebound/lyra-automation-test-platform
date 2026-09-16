@@ -10,6 +10,7 @@ from app.database import Database
 from app.services.integrations.outbox import IntegrationOutbox
 from app.services.integrations.report_consumer import InvestigationReportStore, ReportMessageError
 from app.services.integrations.store import IntegrationEventStore
+from app.services.runtime_store import RuntimeStore
 
 
 class RecordingPublisher:
@@ -76,6 +77,40 @@ class GameTestEventTests(unittest.TestCase):
             events = conn.execute("SELECT event_id FROM agent_event_outbox").fetchall()
         self.assertEqual([row["trigger_decision"] for row in findings], ["shadow"])
         self.assertEqual(events, [])
+
+    def test_runtime_terminal_result_and_trigger_are_atomic(self) -> None:
+        runtime = RuntimeStore(self.database)
+        runtime.terminal_result_sink = self.store
+        runtime.save(
+            "automation_run", "automation-1",
+            {
+                "id": "automation-1", "suite_id": "smoke", "status": "failed",
+                "execution_source": "real", "created_at": "2026-09-16T00:00:00Z",
+                "finished_at": "2026-09-16T00:01:00Z", "output_tail": ["assertion failed"],
+                "target_id": "windows_client", "device_id": "device-1",
+            },
+        )
+        with self.database.connect() as conn:
+            mapping = conn.execute(
+                "SELECT native_kind FROM integration_runs WHERE native_id = 'automation-1'"
+            ).fetchone()
+            snapshot_count = conn.execute("SELECT COUNT(*) FROM integration_result_snapshots").fetchone()[0]
+            trigger_count = conn.execute("SELECT COUNT(*) FROM agent_trigger_jobs").fetchone()[0]
+        self.assertEqual(mapping["native_kind"], "automation_run")
+        self.assertEqual((snapshot_count, trigger_count), (1, 1))
+
+    def test_reconciler_repairs_terminal_runtime_row_without_duplicate(self) -> None:
+        with self.database.connect() as conn:
+            conn.execute(
+                "INSERT INTO runtime_tasks(namespace, id, updated_at, payload) VALUES (?, ?, ?, ?)",
+                (
+                    "basic_run", "basic-recovered", "2026-09-16T00:01:00Z",
+                    '{"id":"basic-recovered","name":"smoke","status":"failed",'
+                    '"execution_source":"real","finished_at":"2026-09-16T00:01:00Z"}',
+                ),
+            )
+        self.assertEqual(self.store.reconcile_terminal_results(), 1)
+        self.assertEqual(self.store.reconcile_terminal_results(), 0)
 
     def test_simulated_and_agent_child_runs_do_not_open_new_investigations(self) -> None:
         self._capture_failure("native-demo", "demo-device-1")

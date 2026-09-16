@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import mimetypes
+import os
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
@@ -11,6 +13,7 @@ from app.services.artifact_storage import ArtifactStorage
 from app.services.catalog import TestCatalogService
 from app.services.integrations.auth import IntegrationPrincipal
 from app.services.integrations.run_facade import IntegrationError
+from app.services.integrations.events import canonical_json, payload_hash, platform_id
 
 
 class IntegrationEvidenceService:
@@ -134,6 +137,7 @@ class IntegrationEvidenceService:
             candidates.append((storage_key, kind, {"original_kind": kind}))
 
         with self.database.connect() as conn:
+            changed: list[dict[str, Any]] = []
             for storage_key, kind, source in candidates:
                 if storage_key.startswith("inline:"):
                     raw = str(source["inline_text"]).encode("utf-8")
@@ -152,6 +156,11 @@ class IntegrationEvidenceService:
                 artifact_id = "artifact-" + hashlib.sha256(
                     f"{mapping['external_run_id']}\0{storage_key}".encode("utf-8")
                 ).hexdigest()[:24]
+                previous = conn.execute(
+                    "SELECT sha256, availability FROM integration_artifacts "
+                    "WHERE external_run_id = ? AND storage_key = ?",
+                    (mapping["external_run_id"], storage_key),
+                ).fetchone()
                 conn.execute(
                     """
                     INSERT INTO integration_artifacts (
@@ -186,6 +195,49 @@ class IntegrationEvidenceService:
                         now,
                     ),
                 )
+                if previous is None or previous["sha256"] != digest or previous["availability"] != "ready":
+                    changed.append({"artifact_id": artifact_id, "kind": kind, "sha256": digest})
+            if changed and os.getenv("AGENT_INTEGRATION_ENABLED", "false").strip().lower() in {"1", "true", "yes"}:
+                self._emit_evidence_updated(conn, mapping, changed, now)
+
+    @staticmethod
+    def _emit_evidence_updated(conn, mapping: dict[str, Any], artifacts: list[dict[str, Any]], now: str) -> None:
+        detail = conn.execute(
+            "SELECT investigation_id, root_event_id, causation_id FROM integration_runs "
+            "WHERE external_run_id = ?",
+            (mapping["external_run_id"],),
+        ).fetchone()
+        event_id = f"evt-{uuid.uuid4()}"
+        event = {
+            "schema_version": "1.0", "event_id": event_id,
+            "event_type": "game_test.evidence.updated", "source": platform_id(),
+            "project_id": mapping["project_id"], "occurred_at": now, "published_at": now,
+            "correlation_id": mapping["external_run_id"],
+            "causation_id": detail["causation_id"] if detail else None,
+            "root_event_id": (detail["root_event_id"] if detail else None) or event_id,
+            "investigation_id": detail["investigation_id"] if detail else None,
+            "data": {
+                "run_ref": {
+                    "provider_id": platform_id(), "project_id": mapping["project_id"],
+                    "run_id": mapping["external_run_id"],
+                },
+                "artifacts": artifacts,
+            },
+        }
+        encoded = canonical_json(event)
+        conn.execute(
+            """
+            INSERT INTO agent_event_outbox
+              (event_id, event_type, routing_key, payload_hash, payload, status,
+               attempt, lease_owner, lease_expires_at, next_attempt_at, last_error,
+               created_at, published_at)
+            VALUES (?, ?, ?, ?, ?, 'pending', 0, '', NULL, ?, '', ?, NULL)
+            """,
+            (
+                event_id, event["event_type"], f"evidence.updated.{platform_id()}",
+                payload_hash(event), encoded, now, now,
+            ),
+        )
 
     @staticmethod
     def _hash_file(path) -> str:

@@ -107,6 +107,7 @@ class CiPipelineService:
         job_queue: PersistentExecutionQueue | None = None,
         artifact_root: Path | None = None,
         visual_inspection_service: Any | None = None,
+        terminal_result_sink: Any | None = None,
     ) -> None:
         self.catalog_service = catalog_service
         self.db_path = db_path or catalog_service.db_path
@@ -117,6 +118,7 @@ class CiPipelineService:
         self.poll_interval_seconds = poll_interval_seconds
         self.job_queue = job_queue
         self.visual_inspection_service = visual_inspection_service
+        self.terminal_result_sink = terminal_result_sink
         self.artifacts = RunArtifactStore(artifact_root or self.db_path.parent / "runs")
         # Pipelines targeting the same device are serialized; different devices
         # can run concurrently. The database lease also protects multi-process use.
@@ -1216,6 +1218,12 @@ class CiPipelineService:
                 f"UPDATE ci_pipelines SET {assignments} WHERE id = ?",
                 (*updates.values(), pipeline_id),
             )
+            if self.terminal_result_sink is not None and updates.get("status") in self.TERMINAL_RUN_STATUSES:
+                row = conn.execute("SELECT * FROM ci_pipelines WHERE id = ?", (pipeline_id,)).fetchone()
+                if row is not None:
+                    self.terminal_result_sink.capture_runtime_result(
+                        conn, namespace="ci_pipeline", task_id=pipeline_id, payload=dict(row)
+                    )
 
     def _connect(self):
         return self.database.connect()

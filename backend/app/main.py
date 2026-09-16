@@ -94,6 +94,8 @@ from app.services.integrations import (
     IntegrationEvidenceService,
     IntegrationRunFacade,
     InvestigationReportStore,
+    AgentServiceClient,
+    AgentServiceUnavailable,
 )
 from app.services.integrations.auth import IntegrationAuthError
 from app.runtime_network import replay_bridge_control_plane_url, replay_bridge_ws_url
@@ -119,7 +121,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="Android and Windows Unreal Game Test Platform",
+    title="Unreal Game Test Platform",
     version="0.2.0",
     lifespan=lifespan,
 )
@@ -413,6 +415,10 @@ test_catalog_service = TestCatalogService(
 )
 integration_event_store = IntegrationEventStore(platform_database)
 test_catalog_service.terminal_result_sink = integration_event_store
+if test_runner.store is not None:
+    test_runner.store.terminal_result_sink = integration_event_store
+if automation_service.store is not None:
+    automation_service.store.terminal_result_sink = integration_event_store
 test_run_batch_service = TestRunBatchService(
     catalog_service=test_catalog_service,
     database=platform_database,
@@ -437,11 +443,13 @@ integration_evidence = IntegrationEvidenceService(
     artifact_storage,
 )
 integration_reports = InvestigationReportStore(platform_database)
+agent_service = AgentServiceClient()
 ci_pipeline_service = CiPipelineService(
     test_catalog_service,
     job_queue=execution_queue,
     artifact_root=artifact_root / "runs",
     visual_inspection_service=visual_inspection_service,
+    terminal_result_sink=integration_event_store,
 )
 for saved_recording in input_recording_service.status():
     if saved_recording.get("status") != "saved" or not saved_recording.get("path"):
@@ -566,6 +574,60 @@ app.include_router(
 )
 app.add_exception_handler(IntegrationError, integration_exception_response)
 app.add_exception_handler(IntegrationAuthError, integration_auth_exception_response)
+
+
+class AgentInvestigationCreateRequest(BaseModel):
+    project_id: str = Field(default="default", min_length=1, max_length=128)
+    goal: str = Field(min_length=1, max_length=4000)
+    scope: dict = Field(default_factory=dict)
+    budget: dict[str, int] = Field(default_factory=dict)
+
+
+class AgentInvestigationInputRequest(BaseModel):
+    project_id: str = Field(default="default", min_length=1, max_length=128)
+    expected_revision: int = Field(ge=1)
+    kind: str = Field(default="context", pattern="^(context|decision|evidence)$")
+    content: str = Field(min_length=1, max_length=16000)
+
+
+class AgentInvestigationOperationRequest(BaseModel):
+    project_id: str = Field(default="default", min_length=1, max_length=128)
+    goal: str | None = Field(default=None, max_length=4000)
+    budget: dict[str, int] = Field(default_factory=dict)
+
+
+def _agent_call(operation):
+    try:
+        return operation()
+    except AgentServiceUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/api/agent-investigations", status_code=202)
+def create_agent_investigation(request: AgentInvestigationCreateRequest):
+    return _agent_call(lambda: agent_service.create(
+        project_id=request.project_id, goal=request.goal, scope=request.scope, budget=request.budget,
+    ))
+
+
+@app.post("/api/agent-investigations/{investigation_id}/inputs", status_code=202)
+def add_agent_investigation_input(investigation_id: str, request: AgentInvestigationInputRequest):
+    return _agent_call(lambda: agent_service.input(
+        investigation_id, project_id=request.project_id, expected_revision=request.expected_revision,
+        kind=request.kind, content=request.content,
+    ))
+
+
+@app.post("/api/agent-investigations/{investigation_id}/cancel", status_code=202)
+def cancel_agent_investigation(investigation_id: str, request: AgentInvestigationOperationRequest):
+    return _agent_call(lambda: agent_service.cancel(investigation_id, project_id=request.project_id))
+
+
+@app.post("/api/agent-investigations/{investigation_id}/reopen", status_code=202)
+def reopen_agent_investigation(investigation_id: str, request: AgentInvestigationOperationRequest):
+    return _agent_call(lambda: agent_service.reopen(
+        investigation_id, project_id=request.project_id, goal=request.goal, budget=request.budget,
+    ))
 
 
 @app.get("/api/agent-investigations")

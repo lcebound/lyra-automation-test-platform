@@ -486,7 +486,7 @@
         <section class="view investigation-view" data-view="investigations">
           <section class="summary-grid four-columns"><article class="summary-card accent-blue"><span>调查总数</span><strong id="investigationTotalCount">0</strong><small>只读报告投影</small></article><article class="summary-card accent-teal"><span>调查中</span><strong id="investigationActiveCount">0</strong><small>含等待复测与输入</small></article><article class="summary-card accent-green"><span>已完成</span><strong id="investigationCompletedCount">0</strong><small>不等于问题已修复</small></article><article class="summary-card accent-gray"><span>证据不足</span><strong id="investigationInconclusiveCount">0</strong><small>保留未解问题</small></article></section>
           <section class="investigation-layout">
-            <section class="panel investigation-list-panel"><div class="panel-head"><div><p class="section-kicker">AGENT INVESTIGATIONS</p><h2>调查记录</h2><p>平台失败事件与 Agent 补证复测统一关联到同一调查。</p></div><span class="soft-label">最新 revision</span></div><div id="investigationList" class="investigation-list"><div class="empty-state"><strong>暂无调查</strong><span>自动触发默认处于 shadow 模式。</span></div></div></section>
+            <section class="panel investigation-list-panel"><div class="panel-head"><div><p class="section-kicker">AGENT INVESTIGATIONS</p><h2>调查记录</h2><p>平台失败事件与 Agent 补证复测统一关联到同一调查。</p></div><button id="createInvestigationBtn" class="secondary-button" type="button">发起调查</button></div><div id="investigationList" class="investigation-list"><div class="empty-state"><strong>暂无调查</strong><span>自动触发默认处于 shadow 模式。</span></div></div></section>
             <section class="panel investigation-detail-panel"><div class="panel-head"><div><p class="section-kicker">READ-ONLY REPORT</p><h2>调查报告</h2><p>原始测试结果不会被 Agent 结论覆盖。</p></div><span id="investigationDetailState" class="soft-label">请选择调查</span></div><div id="investigationDetail" class="investigation-detail"><div class="empty-state"><strong>请选择一条调查</strong><span>查看证据声明、限制、建议和修复验证状态。</span></div></div></section>
           </section>
         </section>
@@ -502,6 +502,6 @@
       </main>
     </div>
     <script src="./api-client.js?v=20260821-test-knowledge-v2"></script>
-    <script src="./app.js?v=20260916-agent-investigations-v1"></script>
+    <script src="./app.js?v=20260916-agent-investigations-v2"></script>
   </body>
 </html>

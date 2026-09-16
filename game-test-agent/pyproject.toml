@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "game-test-agent"
+version = "0.1.0"
+description = "Durable evidence-driven investigation service for game test failures"
+requires-python = ">=3.10"
+dependencies = [
+  "fastapi==0.115.6",
+  "uvicorn[standard]==0.34.0",
+  "pydantic>=2.12.2,<3",
+  "sqlalchemy==2.0.36",
+  "pymysql==1.1.1",
+  "pika==1.3.2",
+  "temporalio==1.9.0",
+  "openai-agents==0.22.2",
+  "httpx==0.28.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest==8.3.4", "ruff==0.8.4"]
+
+[project.scripts]
+game-test-agent-api = "game_test_agent.api.main:run"
+game-test-agent-worker = "game_test_agent.worker:run"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/game_test_agent"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+

@@ -29,6 +29,7 @@ const els = {
   investigationList: document.querySelector("#investigationList"),
   investigationDetail: document.querySelector("#investigationDetail"),
   investigationDetailState: document.querySelector("#investigationDetailState"),
+  createInvestigationBtn: document.querySelector("#createInvestigationBtn"),
   form: document.querySelector("#runForm"),
   deviceIdInput: document.querySelector("#deviceIdInput"),
   runPlatformInput: document.querySelector("#runPlatformInput"),
@@ -1102,6 +1103,13 @@ function renderInvestigationDetail(item) {
     <section class="investigation-report-grid">
       <div><h3>建议（未执行）</h3>${recommendations.length ? `<ul>${recommendations.map((value) => `<li>${escapeHtml(value)}</li>`).join("")}</ul>` : '<p class="step">无</p>'}</div>
       <div><h3>未解问题</h3>${unresolved.length ? `<ul>${unresolved.map((value) => `<li>${escapeHtml(value)}</li>`).join("")}</ul>` : '<p class="step">无</p>'}</div>
+    </section>
+    <section class="investigation-report-section investigation-actions">
+      <h3>人工操作</h3>
+      <button class="secondary-button" type="button" data-investigation-action="input">补充输入</button>
+      <button class="secondary-button" type="button" data-investigation-action="reopen">重新调查</button>
+      <button class="secondary-button" type="button" data-investigation-action="cancel">停止调查</button>
+      <small>停止调查不会宣称外部运行已经停止；Worker 会继续对账未完成操作。</small>
     </section>
     <footer class="investigation-report-footer"><span>Root event: ${escapeHtml(item.root_event_id)}</span><span>Report hash: ${escapeHtml(item.report_hash || "-")}</span></footer>
   `;
@@ -4934,6 +4942,52 @@ els.investigationList?.addEventListener("click", (event) => {
   if (!button) return;
   activeInvestigationId = button.dataset.investigationId;
   renderInvestigations(latestInvestigations);
+});
+
+els.createInvestigationBtn?.addEventListener("click", async () => {
+  const goal = window.prompt("请输入调查目标");
+  if (!goal?.trim()) return;
+  try {
+    await getJson("/api/agent-investigations", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project_id: "default", goal: goal.trim(), scope: {}, budget: {} }),
+    });
+    window.alert("调查请求已受理；状态会在 Agent 报告事件返回后出现。");
+    await refresh();
+  } catch (error) {
+    window.alert(error.message || String(error));
+  }
+});
+
+els.investigationDetail?.addEventListener("click", async (event) => {
+  const button = event.target.closest("[data-investigation-action]");
+  if (!button || !activeInvestigationId) return;
+  const current = latestInvestigations.find((item) => item.investigation_id === activeInvestigationId);
+  if (!current) return;
+  const action = button.dataset.investigationAction;
+  const endpoint = action === "input" ? "inputs" : action;
+  const path = `/api/agent-investigations/${encodeURIComponent(activeInvestigationId)}/${endpoint}`;
+  let payload = { project_id: current.project_id || "default" };
+  if (action === "input") {
+    const content = window.prompt("请输入新增背景、决定或证据说明");
+    if (!content?.trim()) return;
+    payload = { ...payload, expected_revision: Number(current.revision), kind: "context", content: content.trim() };
+  } else if (action === "reopen") {
+    const goal = window.prompt("请输入重新调查目标（可留空沿用原目标）", "");
+    if (goal === null) return;
+    payload = { ...payload, goal: goal.trim() || null, budget: {} };
+  } else if (!window.confirm("确认停止继续调查？外部运行可能仍需时间完成清理。")) {
+    return;
+  }
+  try {
+    await getJson(path, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+    });
+    window.alert("操作已受理。");
+    await refresh();
+  } catch (error) {
+    window.alert(error.message || String(error));
+  }
 });
 
 window.addEventListener("hashchange", () => {

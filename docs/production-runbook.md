@@ -122,3 +122,28 @@ POST /api/artifacts/retention/cleanup
 8. 验证 MySQL 备份可恢复到隔离环境。
 
 没有真实设备、生产 MySQL 和共享存储时，只能验证软件门禁，不能宣称完成了机房级容量或灾备验收。
+
+## 8. 独立 Game Test Agent 上线与恢复
+
+Agent API、Temporal Worker、Agent 业务库、RabbitMQ 和平台 MCP Adapter 分开部署。Agent 业务库不与平台表建外键；Temporal 使用托管服务或经过容量与恢复验证的集群。仓库 `docker-compose.yml` 中的 `auto-setup` 仅供开发联调，不能作为生产 HA 方案。
+
+生产门禁：
+
+- RabbitMQ 至少跨三个故障域部署，事件队列使用 quorum queue；生产者开启 confirm 和 mandatory，消费者手动 ACK。
+- Agent API 使用 `AGENT_API_TOKEN`，平台使用独立 `GAME_TEST_AGENT_TOKEN`；MCP Adapter 使用范围更窄的 `AGENT_SERVICE_TOKEN`。三者不得复用。
+- Agent API/Worker 使用独立 MySQL 账号；凭据从密钥系统注入，不进入事件、报告、模型上下文或日志。
+- `AGENT_PROJECT_IDS`、MCP provider allowlist、最大设备分钟、并发和调查深度均显式配置。首版不授权故障注入、环境重置、基线提升、制品删除或代码提交。
+- 上线前保存 SDK 源码包 SHA-256、依赖锁、镜像 digest、提示词/策略版本和 Temporal Workflow build ID。
+
+必须在预发布执行以下故障演练并保存事件 ID、调查 ID、Workflow ID 和数据库行作为验收证据：
+
+1. 平台终态提交后、Outbox 发布前杀死 Worker；恢复后同一事件成功发布且没有第二个业务结果。
+2. Agent Inbox 提交后、Temporal 启动前杀死 Dispatcher；恢复后以 `investigation/<id>` 启动一次。
+3. Temporal 已启动但回执丢失；重试得到已存在的 Workflow，不产生第二个调查执行者。
+4. 平台受理复测但 Activity 超时；按 action ID/幂等键对账，未知副作用的预算预留不释放。
+5. 报告入库后、Rabbit confirm 前断网；恢复后重发原 event ID，平台 Inbox 去重。
+6. 重复和乱序发送 investigation revision；平台保留最高 revision，旧消息标记 stale。
+7. 调查进行中关闭模型/MCP provider；生成明确的能力缺失或系统限制报告，不猜测根因。
+8. 取消调查时保留未确认停止的 `outstanding_operations`，不把“停止继续调查”显示成“外部运行已停止”。
+
+恢复顺序为 Agent MySQL、Temporal、RabbitMQ、Agent Worker、Agent API、平台 integration worker。恢复后先检查 Inbox/Outbox 最老积压、`workflow_start_outbox`/`workflow_command_outbox` 重试、Temporal 未完成 Workflow 和 `unknown` 动作，再开启自动触发。不要通过清空队列或重建数据库消除积压；隔离格式错误消息时保留原 payload hash 和审计记录。

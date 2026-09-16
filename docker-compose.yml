@@ -41,6 +41,97 @@ services:
       retries: 30
       start_period: 15s
 
+  agent-mysql:
+    image: mysql:8.4
+    container_name: lyra-agent-mysql
+    restart: unless-stopped
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_0900_as_cs"]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${AGENT_MYSQL_ROOT_PASSWORD:-agent-local-root-password}
+      MYSQL_DATABASE: game_test_agent
+      MYSQL_USER: game_test_agent
+      MYSQL_PASSWORD: ${AGENT_MYSQL_PASSWORD:-agent-local-password}
+    volumes:
+      - agent_mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 3s
+      timeout: 3s
+      retries: 45
+      start_period: 20s
+
+  temporal:
+    image: temporalio/auto-setup:${TEMPORAL_VERSION:-1.27.2}
+    container_name: lyra-agent-temporal
+    restart: unless-stopped
+    depends_on:
+      agent-mysql:
+        condition: service_healthy
+    environment:
+      DB: mysql8
+      DB_PORT: 3306
+      MYSQL_SEEDS: agent-mysql
+      MYSQL_USER: root
+      MYSQL_PWD: ${AGENT_MYSQL_ROOT_PASSWORD:-agent-local-root-password}
+      DYNAMIC_CONFIG_FILE_PATH: config/dynamicconfig/development-sql.yaml
+    ports:
+      - "127.0.0.1:${TEMPORAL_PORT:-7233}:7233"
+
+  agent-api:
+    build:
+      context: game-test-agent
+    container_name: lyra-game-test-agent-api
+    restart: unless-stopped
+    depends_on:
+      agent-mysql:
+        condition: service_healthy
+    command: ["uvicorn", "game_test_agent.api.main:app", "--host", "0.0.0.0", "--port", "8090"]
+    environment:
+      AGENT_DATABASE_URL: mysql+pymysql://game_test_agent:${AGENT_MYSQL_PASSWORD:-agent-local-password}@agent-mysql:3306/game_test_agent?charset=utf8mb4
+      AGENT_API_TOKEN: ${GAME_TEST_AGENT_TOKEN:-}
+      AGENT_PROJECT_IDS: ${AGENT_PROJECT_IDS:-default}
+    ports:
+      - "127.0.0.1:${GAME_TEST_AGENT_PORT:-8090}:8090"
+
+  platform-mcp:
+    build:
+      context: integrations/platform-mcp
+    container_name: lyra-platform-mcp
+    restart: unless-stopped
+    command: ["python", "-m", "platform_mcp.server"]
+    environment:
+      MCP_TRANSPORT: streamable-http
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: 8010
+      PLATFORM_API_URL: ${AGENT_API_URL:-http://host.docker.internal:18080}
+      PLATFORM_SERVICE_TOKEN: ${AGENT_SERVICE_TOKEN}
+      PLATFORM_PROJECT_ID: ${AGENT_DEFAULT_PROJECT_ID:-default}
+
+  agent-worker:
+    build:
+      context: game-test-agent
+    container_name: lyra-game-test-agent-worker
+    restart: unless-stopped
+    depends_on:
+      agent-mysql:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      temporal:
+        condition: service_started
+      platform-mcp:
+        condition: service_started
+    command: ["python", "-m", "game_test_agent.worker"]
+    environment:
+      AGENT_DATABASE_URL: mysql+pymysql://game_test_agent:${AGENT_MYSQL_PASSWORD:-agent-local-password}@agent-mysql:3306/game_test_agent?charset=utf8mb4
+      AGENT_TEMPORAL_ADDRESS: temporal:7233
+      AGENT_TEMPORAL_NAMESPACE: default
+      AGENT_TEMPORAL_TASK_QUEUE: game-test-investigations
+      AGENT_RABBITMQ_URL: amqp://${RABBITMQ_USER:-game-test-platform}:${RABBITMQ_PASSWORD}@rabbitmq:5672/%2F
+      AGENT_PROJECT_IDS: ${AGENT_PROJECT_IDS:-default}
+      PLATFORM_MCP_URL: http://platform-mcp:8010/mcp
+
 volumes:
   mysql_data:
   rabbitmq_data:
+  agent_mysql_data:

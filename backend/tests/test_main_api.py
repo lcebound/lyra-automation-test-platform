@@ -46,7 +46,7 @@ class MainApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             response.json()["info"]["title"],
-            "Android and Windows Unreal Game Test Platform",
+            "Unreal Game Test Platform",
         )
         paths = response.json()["paths"]
         self.assertIn("/api/chaos/plans/preview", paths)
@@ -68,6 +68,9 @@ class MainApiTests(unittest.TestCase):
         self.assertIn("/api/integrations/v1/investigations", paths)
         self.assertIn("/api/agent-investigations", paths)
         self.assertIn("/api/agent-investigations/{investigation_id}", paths)
+        self.assertIn("/api/agent-investigations/{investigation_id}/inputs", paths)
+        self.assertIn("/api/agent-investigations/{investigation_id}/cancel", paths)
+        self.assertIn("/api/agent-investigations/{investigation_id}/reopen", paths)
 
     def test_agent_investigation_projection_is_available_to_operator_ui(self) -> None:
         response = self.client.get("/api/agent-investigations", params={"project_id": "default"})

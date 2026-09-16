@@ -34,6 +34,13 @@ DEFAULT_RULES: tuple[dict[str, Any], ...] = (
         "severity": "high",
         "policy": {"comparison_status": "comparable", "regression": True},
     },
+    {
+        "rule_id": "execution-infrastructure-failure",
+        "version": "1",
+        "kind": "infrastructure_failure",
+        "severity": "high",
+        "policy": {"native_kind": "execution_job", "execution_status": "failed"},
+    },
 )
 
 
@@ -76,6 +83,16 @@ class TriggerPolicy:
                 and bool(comparison.get("regression")) is bool(policy.get("regression"))
             ):
                 facts = comparison
+            elif (
+                kind == "infrastructure_failure"
+                and run.get("native_kind") == policy.get("native_kind")
+                and result.get("execution_status") == policy.get("execution_status")
+            ):
+                facts = {
+                    "failure_class": result.get("failure_class"),
+                    "summary": result.get("summary"),
+                    "attempt": result.get("attempt"),
+                }
             if facts is not None:
                 findings.append(self._finding(result, run, rule, facts))
         return TriggerDecision(tuple(findings))

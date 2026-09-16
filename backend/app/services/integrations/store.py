@@ -113,6 +113,155 @@ class IntegrationEventStore:
         )
         return str(run["external_run_id"])
 
+    def capture_runtime_result(
+        self, conn: DatabaseConnection, *, namespace: str, task_id: str, payload: dict[str, Any]
+    ) -> str | None:
+        """Normalize legacy RuntimeStore terminal writes in the same transaction."""
+        if not self.enabled or namespace not in {
+            "basic_run", "automation_run", "buildgraph_run", "ci_pipeline", "execution_job"
+        }:
+            return None
+        status = str(payload.get("status") or "unknown")
+        if status not in {"passed", "failed", "canceled", "skipped"}:
+            return None
+        project_id = os.getenv("AGENT_DEFAULT_PROJECT_ID", "default").strip() or "default"
+        mapping = conn.execute(
+            "SELECT * FROM integration_runs WHERE provider_id = ? AND project_id = ? "
+            "AND native_kind = ? AND native_id = ?",
+            (platform_id(), project_id, namespace, task_id),
+        ).fetchone()
+        now = utc_now()
+        if mapping is None:
+            external_run_id = "run-" + str(uuid.uuid5(uuid.NAMESPACE_URL, f"lyra:{namespace}:{task_id}"))
+            target = payload.get("target") or payload.get("target_platform")
+            context = {
+                "project_id": project_id,
+                "build": {
+                    "id": payload.get("artifact_version") or None,
+                    "sha256": payload.get("artifact_sha256") or None,
+                    "revision": payload.get("commit_sha") or None,
+                },
+                "test_ref": {"test_id": f"{namespace}:{payload.get('suite_id') or payload.get('name') or task_id}"},
+                "environment": {
+                    "target_kind": target, "target_id": payload.get("device_id"),
+                    "environment_fingerprint": None,
+                },
+                "captured_at": now,
+            }
+            conn.execute(
+                """
+                INSERT INTO integration_runs (
+                  external_run_id, provider_id, service_principal, project_id, action_id,
+                  native_kind, native_id, execution_job_ids, origin, investigation_id,
+                  root_event_id, causation_id, investigation_depth, context_snapshot,
+                  normalization_version, created_at, updated_at
+                ) VALUES (?, ?, 'platform-system', ?, ?, ?, ?, '[]', 'platform',
+                          NULL, NULL, NULL, 0, ?, '1.0', ?, ?)
+                """,
+                (
+                    external_run_id, platform_id(), project_id, f"platform-{namespace}:{task_id}",
+                    namespace, task_id, canonical_json(context), now, now,
+                ),
+            )
+            mapping = conn.execute(
+                "SELECT * FROM integration_runs WHERE external_run_id = ?", (external_run_id,)
+            ).fetchone()
+        run = dict(mapping)
+        latest = conn.execute(
+            "SELECT revision, result_hash FROM integration_result_snapshots "
+            "WHERE external_run_id = ? ORDER BY revision DESC LIMIT 1",
+            (run["external_run_id"],),
+        ).fetchone()
+        revision = int(latest["revision"]) + 1 if latest else 1
+        context = json.loads(str(run.get("context_snapshot") or "{}"))
+        output = payload.get("output_tail") or payload.get("logs") or []
+        summary = str(payload.get("summary") or payload.get("error") or (output[-1] if output else status))
+        result = {
+            "schema_version": "1.0", "normalization_version": "1.0",
+            "run_ref": {"provider_id": run["provider_id"], "project_id": project_id,
+                        "run_id": run["external_run_id"]},
+            "revision": revision,
+            "execution_status": {"passed": "succeeded", "failed": "failed", "canceled": "canceled",
+                                 "skipped": "succeeded"}.get(status, "unknown"),
+            "test_verdict": {"passed": "passed", "failed": "failed", "skipped": "inconclusive"}.get(
+                status, "not_evaluated"
+            ),
+            "execution_source": payload.get("execution_source", "real"), "raw_status": status,
+            "started_at": payload.get("started_at") or payload.get("created_at"),
+            "finished_at": payload.get("finished_at") or now, "build": context.get("build"),
+            "test_ref": context.get("test_ref"), "environment": context.get("environment") or {},
+            "summary": summary, "log_excerpt": "\n".join(str(item) for item in output[-30:]),
+            "findings": [], "evidence_manifest_ref": None,
+            "metrics": payload.get("performance_summary") or {},
+            "failure_class": payload.get("failure_class"), "attempt": payload.get("attempt"),
+            "missing_fields": ["environment.environment_fingerprint"],
+            "native_reference": {"kind": namespace, "id": task_id, "execution_job_ids": []},
+        }
+        digest = payload_hash({key: value for key, value in result.items() if key != "revision"})
+        if latest and latest["result_hash"] == digest:
+            return str(run["external_run_id"])
+        conn.execute(
+            "INSERT INTO integration_result_snapshots "
+            "(id, external_run_id, revision, result_hash, result, snapshotted_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (str(uuid.uuid4()), run["external_run_id"], revision, digest, canonical_json(result), now),
+        )
+        conn.execute(
+            """
+            INSERT INTO agent_trigger_jobs
+              (id, external_run_id, result_revision, status, attempt, lease_owner,
+               lease_expires_at, next_attempt_at, decision, last_error, created_at, updated_at)
+            VALUES (?, ?, ?, 'pending', 0, '', NULL, ?, '{}', '', ?, ?)
+            """,
+            (str(uuid.uuid4()), run["external_run_id"], revision, now, now, now),
+        )
+        return str(run["external_run_id"])
+
+    def reconcile_terminal_results(self) -> int:
+        """Repair legacy/restart windows that missed the in-transaction terminal hook."""
+        if not self.enabled:
+            return 0
+        repaired = 0
+        with self.database.connect() as conn:
+            rows = conn.execute(
+                "SELECT namespace, id, payload FROM runtime_tasks "
+                "WHERE namespace IN ('basic_run', 'automation_run', 'buildgraph_run')"
+            ).fetchall()
+            for row in rows:
+                payload = json.loads(str(row["payload"]))
+                before = conn.execute(
+                    "SELECT COUNT(*) FROM integration_runs WHERE native_kind = ? AND native_id = ?",
+                    (row["namespace"], row["id"]),
+                ).fetchone()[0]
+                self.capture_runtime_result(
+                    conn, namespace=str(row["namespace"]), task_id=str(row["id"]), payload=payload
+                )
+                repaired += int(before == 0 and payload.get("status") in {"passed", "failed", "canceled", "skipped"})
+            for row in conn.execute(
+                "SELECT * FROM ci_pipelines WHERE status IN ('passed', 'failed', 'canceled', 'skipped')"
+            ).fetchall():
+                before = conn.execute(
+                    "SELECT COUNT(*) FROM integration_runs WHERE native_kind = 'ci_pipeline' AND native_id = ?",
+                    (row["id"],),
+                ).fetchone()[0]
+                self.capture_runtime_result(
+                    conn, namespace="ci_pipeline", task_id=str(row["id"]), payload=dict(row)
+                )
+                repaired += int(before == 0)
+            for row in conn.execute(
+                "SELECT * FROM execution_jobs WHERE status = 'failed' AND attempt >= max_attempts"
+            ).fetchall():
+                before = conn.execute(
+                    "SELECT COUNT(*) FROM integration_runs WHERE native_kind = 'execution_job' AND native_id = ?",
+                    (row["id"],),
+                ).fetchone()[0]
+                payload = dict(row)
+                payload["summary"] = payload.get("error") or "Execution job exhausted retries"
+                self.capture_runtime_result(
+                    conn, namespace="execution_job", task_id=str(row["id"]), payload=payload
+                )
+                repaired += int(before == 0)
+        return repaired
+
     def process_next_trigger(self, worker_id: str = "integration-worker") -> dict[str, Any] | None:
         now = utc_now()
         with self.database.connect() as conn:

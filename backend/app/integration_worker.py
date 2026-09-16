@@ -24,8 +24,15 @@ class IntegrationWorker:
         self.outbox = IntegrationOutbox(database)
         self.broker_url = os.getenv("AGENT_BROKER_URL", "").strip()
         self.publisher = RabbitMqPublisher(self.broker_url) if self.broker_url else None
+        self._last_reconcile = 0.0
 
     def run_once(self) -> bool:
+        now = time.monotonic()
+        if now - self._last_reconcile >= 30:
+            repaired = self.events.reconcile_terminal_results()
+            self._last_reconcile = now
+            if repaired:
+                LOGGER.info("Reconciled %d missing integration terminal snapshots", repaired)
         did_work = self.events.process_next_trigger() is not None
         if self.publisher is not None:
             try:

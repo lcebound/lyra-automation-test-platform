@@ -16,6 +16,7 @@ class RuntimeStore:
         self.database = database if isinstance(database, Database) else Database.for_sqlite(database)
         self.path = self.database.sqlite_path
         self._lock = threading.RLock()
+        self.terminal_result_sink = None
         self.database.initialize_schema()
 
     def save(self, namespace: str, task_id: str, payload: dict[str, Any]) -> None:
@@ -31,6 +32,13 @@ class RuntimeStore:
                 """,
                 (namespace, task_id, updated_at, serialized),
             )
+            if (
+                self.terminal_result_sink is not None
+                and payload.get("status") in {"passed", "failed", "canceled", "skipped"}
+            ):
+                self.terminal_result_sink.capture_runtime_result(
+                    conn, namespace=namespace, task_id=task_id, payload=payload
+                )
 
     def load(self, namespace: str) -> list[dict[str, Any]]:
         with self._lock, self.database.connect() as conn:

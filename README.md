@@ -157,6 +157,14 @@ $env:PYTHONPATH=(Resolve-Path backend).Path
 backend\.venv\Scripts\python.exe -m app.integration_worker
 ```
 
+独立 Agent（独立 MySQL、Temporal、API 与 Worker）可用以下命令联调：
+
+```powershell
+docker compose up -d rabbitmq agent-mysql temporal agent-api agent-worker
+```
+
+平台设置 `GAME_TEST_AGENT_URL` / `GAME_TEST_AGENT_TOKEN` 后，“Agent 调查”页面支持人工发起、补充输入、停止和重新调查。生产环境不能使用 compose 的默认数据库口令或 `temporalio/auto-setup`；它们只用于开发联调。
+
 `AGENT_INTEGRATION_ENABLED=true` 才会在业务终态事务内保存结果快照和触发任务。确认 Agent 消费端、项目映射、Broker ACL 和报告回传均已配置后，再按项目开启 `AGENT_AUTO_TRIGGER_ENABLED=true`。Agent 发起的复测带来源链，平台默认只追加原调查，不自动递归开新调查。详细契约和分期边界见 [`docs/独立游戏测试Agent-当前平台改造设计.md`](docs/独立游戏测试Agent-当前平台改造设计.md)。
 
 服务器压测的 BotClient、场景格式、容量门禁和 LoadNode 协议见 `docs/server-load-testing.md`。
