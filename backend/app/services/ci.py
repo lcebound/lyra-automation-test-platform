@@ -524,7 +524,7 @@ class CiPipelineService:
 
     @staticmethod
     def verify_webhook_signature(raw_body: bytes, signature: str | None) -> bool:
-        secret = os.getenv("CI_WEBHOOK_SECRET", "12345678").strip() or "12345678"
+        secret = os.getenv("CI_WEBHOOK_SECRET", "").strip()
         if not secret or not signature:
             return False
         expected = "sha256=" + hmac.new(

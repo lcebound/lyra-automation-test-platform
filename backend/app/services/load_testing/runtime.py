@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from app.services.load_testing.schemas import LoadScenarioDefinition
 from app.services.load_testing.node_resources import NodeResourceSampler
+from app.services.load_testing.preflight import STATE_FIELDS, joined_game, run_single_bot_probe
 from app.services.replay_bridge import ReplayBridgeHub, ReplayBridgeSequenceCompiler
 
 
@@ -18,6 +19,7 @@ from app.services.replay_bridge import ReplayBridgeHub, ReplayBridgeSequenceComp
 class BotProcess:
     bot_id: str
     started_at: float
+    started_wall_at: float = 0.0
     process: subprocess.Popen[str] | None = None
     log_handle: Any = None
     startup_latency_ms: float = 0.0
@@ -26,6 +28,10 @@ class BotProcess:
     bridge_device_id: str = ""
     replay_sent_at: float = 0.0
     behavior_started: bool = False
+    bridge_connected: bool = False
+    server_joined: bool = False
+    waiting_respawn_at: float | None = None
+    completed_behavior_steps: int = 0
     bridge_failure: str = ""
     behavior_driver: str = "replay"
     seen_action_indices: set[int] = field(default_factory=set)
@@ -63,6 +69,7 @@ class LocalLoadNodeRuntime:
         bridge_ws_url: str = "",
         resource_sampler: NodeResourceSampler | None = None,
         bot_id_offset: int = 0,
+        bridge_device_prefix: str = "",
     ) -> None:
         self.artifact_dir = artifact_dir
         self.definition = definition
@@ -71,11 +78,13 @@ class LocalLoadNodeRuntime:
         self.spawn = spawn
         self.bridge = bridge
         self.bridge_ws_url = bridge_ws_url
+        self.bridge_device_prefix = bridge_device_prefix or f"load-{artifact_dir.name}"
         self.resource_sampler = resource_sampler or NodeResourceSampler()
         self.sequence_compiler = ReplayBridgeSequenceCompiler()
         self.bots: list[BotProcess] = []
         self._next_id = max(0, bot_id_offset) + 1
         self._failed_since_sample = 0
+        self._failure_details_since_sample: list[dict[str, Any]] = []
         self._stopped_since_sample = 0
         self._successful_actions_since_sample = 0
         self._semantic_events_since_sample: dict[str, int] = {}
@@ -99,6 +108,9 @@ class LocalLoadNodeRuntime:
             bot = active.pop()
             self._stop_bot(bot)
 
+    def preflight(self, cancel_check: Callable[[], None], sleep: Callable[[float], None] = time.sleep, before_disconnect: Callable[[], None] | None = None) -> dict[str, Any]:
+        return run_single_bot_probe(self, cancel_check, sleep, before_disconnect)
+
     def sample(self, target_users: int) -> RuntimeSample:
         self._reap_failed()
         running = [bot for bot in self.bots if bot.active]
@@ -114,9 +126,14 @@ class LocalLoadNodeRuntime:
         now = self.clock()
         grace = self.definition.runtime.startup_grace_seconds
         for bot in active:
-            if not bot.counted_started and now - bot.started_at >= grace:
+            ready = (
+                bot.behavior_started if self.definition.executor == "unreal_headless"
+                else now - bot.started_at >= grace
+            )
+            if not bot.counted_started and ready:
                 bot.counted_started = True
-                bot.startup_latency_ms = max(0.0, (now - bot.started_at) * 1000)
+                if self.definition.executor != "unreal_headless":
+                    bot.startup_latency_ms = max(0.0, (now - bot.started_at) * 1000)
                 latencies.append(bot.startup_latency_ms)
                 started += 1
         success = len(active)
@@ -125,6 +142,8 @@ class LocalLoadNodeRuntime:
             self._successful_actions_since_sample = 0
         failures = self._failed_since_sample
         self._failed_since_sample = 0
+        failure_details = self._failure_details_since_sample
+        self._failure_details_since_sample = []
         stopped = self._stopped_since_sample
         self._stopped_since_sample = 0
         semantic_events = self._semantic_events_since_sample
@@ -141,14 +160,20 @@ class LocalLoadNodeRuntime:
                 **self.resource_sampler.sample(),
                 "pid": os.getpid(),
                 "bot_process_count": len(running),
-                "connected_bot_count": sum(1 for bot in running if bot.replay_sent_at > 0),
+                "bridge_connected_bot_count": sum(1 for bot in running if bot.bridge_connected),
+                "server_joined_bot_count": sum(1 for bot in running if bot.server_joined),
+                # Retain the legacy metric name, now with actual game-join semantics.
+                "connected_bot_count": sum(1 for bot in running if bot.server_joined),
                 "behavior_bot_count": sum(1 for bot in running if bot.behavior_started),
                 "autonomous_behavior_bot_count": sum(
                     1
                     for bot in running
                     if bot.behavior_started and bot.behavior_driver == "autonomous_combat"
                 ),
-                "behavior_step_count": sum(len(bot.seen_action_indices) for bot in self.bots),
+                "behavior_step_count": sum(bot.completed_behavior_steps + len(bot.seen_action_indices) for bot in self.bots),
+                "waiting_respawn_bot_count": sum(1 for bot in running if bot.waiting_respawn_at is not None),
+                "bot_failure_count": failures,
+                "bot_failure_details": failure_details,
                 "autonomous_fire_input_count": semantic_events.get(
                     "load_bot_fire_input", 0
                 ),
@@ -170,11 +195,12 @@ class LocalLoadNodeRuntime:
 
     def _start_bot(self) -> BotProcess:
         bot_id = f"bot-{self._next_id:05d}"
-        bridge_device_id = f"load-{self.artifact_dir.name}-{bot_id}"[:255]
+        bridge_device_id = f"{self.bridge_device_prefix[:230]}-{bot_id}"[:255]
         self._next_id += 1
         started_at = self.clock()
+        started_wall_at = time.time()
         if self.definition.executor == "simulated":
-            return BotProcess(bot_id=bot_id, started_at=started_at, bridge_device_id=bridge_device_id)
+            return BotProcess(bot_id=bot_id, started_at=started_at, started_wall_at=started_wall_at, bridge_device_id=bridge_device_id)
 
         configured = self.definition.runtime.executable.strip()
         executable = Path(configured) if configured else self.default_client_executable
@@ -191,7 +217,6 @@ class LocalLoadNodeRuntime:
             "-nosound",
             "-unattended",
             "-NoSplash",
-            "-log",
             "-stdout",
             "-FullStdOutLogOutput",
             f"-abslog={log_path.resolve()}",
@@ -216,6 +241,7 @@ class LocalLoadNodeRuntime:
                 stdout=log_handle,
                 stderr=subprocess.STDOUT,
                 text=True,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
         except Exception:
             log_handle.close()
@@ -223,6 +249,7 @@ class LocalLoadNodeRuntime:
         return BotProcess(
             bot_id=bot_id,
             started_at=started_at,
+            started_wall_at=started_wall_at,
             process=process,
             log_handle=log_handle,
             bridge_device_id=bridge_device_id,
@@ -245,6 +272,8 @@ class LocalLoadNodeRuntime:
 
     def _reap_failed(self) -> None:
         for bot in self.bots:
+            if bot.stopped:
+                continue
             if bot.process is None or bot.process.poll() is None:
                 continue
             if bot.log_handle is not None and not bot.log_handle.closed:
@@ -252,18 +281,26 @@ class LocalLoadNodeRuntime:
             if not getattr(bot, "_failure_counted", False):
                 setattr(bot, "_failure_counted", True)
                 self._failed_since_sample += 1
+                self._failure_details_since_sample.append({
+                    "bot_id": bot.bot_id, "detail": f"BotClient process exited with code {bot.process.poll()}",
+                })
 
     def _advance_bridge(self, bot: BotProcess) -> None:
+        ready_since = bot.waiting_respawn_at if bot.waiting_respawn_at is not None else bot.started_at
         if self.bridge is None or not self.bridge_ws_url or bot.bridge_failure:
-            if self.clock() - bot.started_at > self._connect_timeout_seconds():
-                bot.bridge_failure = "ReplayBridge is unavailable for BotClient behavior evidence"
-                self._failed_since_sample += 1
-                setattr(bot, "_failure_counted", True)
-                self._stop_bot(bot, count_as_stopped=False)
+            if self.clock() - ready_since > self._connect_timeout_seconds():
+                self._fail_bot(bot, "ReplayBridge is unavailable for BotClient behavior evidence")
             return
         if bot.replay_sent_at <= 0:
             try:
                 self.bridge.wait_connected(bot.bridge_device_id, 0.02)
+                bot.bridge_connected = True
+                state = self.bridge.query_state(bot.bridge_device_id, STATE_FIELDS[:4], timeout_seconds=0.5)
+                if not joined_game(state, self.definition.target.map_name):
+                    if self.clock() - ready_since > self._connect_timeout_seconds():
+                        self._fail_bot(bot, "BotClient connected to platform Bridge but did not join the game server before timeout")
+                    return
+                bot.server_joined = True
                 self.bridge.clear_events(bot.bridge_device_id)
                 sent_at = time.time()
                 actor = self._actor_for_bot(bot.bot_id)
@@ -302,27 +339,45 @@ class LocalLoadNodeRuntime:
                     )
                 bot.replay_sent_at = sent_at
             except RuntimeError:
-                if self.clock() - bot.started_at > self._connect_timeout_seconds():
-                    bot.bridge_failure = "BotClient did not connect ReplayBridge before timeout"
-                    self._failed_since_sample += 1
-                    setattr(bot, "_failure_counted", True)
-                    self._stop_bot(bot, count_as_stopped=False)
+                if self.clock() - ready_since > self._connect_timeout_seconds():
+                    self._fail_bot(bot, "BotClient did not become ready on ReplayBridge/game server before timeout")
             return
         try:
             events = self.bridge.events_since(bot.bridge_device_id, bot.replay_sent_at)
         except RuntimeError:
-            bot.bridge_failure = "BotClient ReplayBridge disconnected"
-            self._failed_since_sample += 1
-            setattr(bot, "_failure_counted", True)
-            self._stop_bot(bot, count_as_stopped=False)
+            self._fail_bot(bot, "BotClient ReplayBridge disconnected")
             return
-        if any(event.get("event") in {"replay_failed", "load_bot_failed"} for event in events):
-            bot.bridge_failure = "BotClient behavior replay failed"
-            self._failed_since_sample += 1
-            setattr(bot, "_failure_counted", True)
-            self._stop_bot(bot, count_as_stopped=False)
-        elif any(event.get("event") in {"replay_started", "load_bot_started"} for event in events):
+        failed_events = [event for event in events if event.get("event") in {"replay_failed", "load_bot_failed"}]
+        if failed_events:
+            last_failure = failed_events[-1]
+            if last_failure.get("event") == "replay_failed" and str(last_failure.get("detail") or "") == "player targets became unavailable":
+                # Match transitions and respawns replace a Pawn without losing
+                # the network client. Re-arm replay on that same client.
+                bot.waiting_respawn_at = self.clock()
+                bot.behavior_started = False
+                bot.server_joined = False
+                bot.replay_sent_at = 0
+                bot.completed_behavior_steps += len(bot.seen_action_indices)
+                bot.seen_action_indices.clear()
+                return
+            self._fail_bot(bot, f"BotClient behavior failed: {failed_events[-1].get('detail') or failed_events[-1].get('event')}")
+            return
+        elif not bot.behavior_started and any(
+            event.get("event") in {"replay_started", "load_bot_started"} for event in events
+        ):
             bot.behavior_started = True
+            bot.waiting_respawn_at = None
+            started_event = next(
+                event for event in events
+                if event.get("event") in {"replay_started", "load_bot_started"}
+            )
+            received_at = started_event.get("received_at")
+            if not isinstance(received_at, (int, float)):
+                received_at = time.time()
+            bot.startup_latency_ms = max(0.0, (float(received_at) - bot.started_wall_at) * 1000)
+        if not bot.behavior_started and self.clock() - ready_since > self._connect_timeout_seconds():
+            self._fail_bot(bot, "BotClient joined but did not start behavior before timeout")
+            return
         for event in events:
             event_name = str(event.get("event") or "")
             if event_name not in {
@@ -358,6 +413,13 @@ class LocalLoadNodeRuntime:
                 "load_bot_reload_input",
             }:
                 self._successful_actions_since_sample += 1
+
+    def _fail_bot(self, bot: BotProcess, detail: str) -> None:
+        bot.bridge_failure = detail
+        self._failed_since_sample += 1
+        self._failure_details_since_sample.append({"bot_id": bot.bot_id, "detail": detail})
+        setattr(bot, "_failure_counted", True)
+        self._stop_bot(bot, count_as_stopped=False)
 
     def _behavior_sequence(self, bot_id: str) -> dict[str, Any]:
         actor = self._actor_for_bot(bot_id)
@@ -420,7 +482,7 @@ class LocalLoadNodeRuntime:
             actions.extend([{**item, "at_ms": int(item["at_ms"]) + offset} for item in base_cycle])
             offset += cycle_ms
         sequence, _warnings = self.sequence_compiler.compile(
-            {"id": bot_id, "source_platform": "windows", "actions": actions}
+            {"id": bot_id, "source_platform": "windows", "map_name": self.definition.target.map_name, "actions": actions}
         )
         return sequence
 

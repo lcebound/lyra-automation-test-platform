@@ -92,13 +92,16 @@ def select_allowed_api_sources(
         normalized.append(
             {
                 "symbol": symbol,
+                "parent": str(source.get("parent") or ""),
                 "header": header,
+                "source": str(source.get("source") or ""),
                 "include": include,
                 "functions": _rank_functions(functions, requested_keys)[:40],
                 "capabilities": source.get("capabilities") if isinstance(source.get("capabilities"), dict) else {},
                 "retrieval": dict(source.get("retrieval") or {}) if isinstance(source.get("retrieval"), dict) else {},
                 "function_details": [
                     dict(item) for item in source.get("function_details", []) or [] if isinstance(item, dict)
+                    and item.get("name") in functions
                 ],
             }
         )
@@ -106,7 +109,20 @@ def select_allowed_api_sources(
     for source in normalized:
         existing = deduped.get(source["symbol"])
         if existing:
+            # Keep the selected declaration's header and methods together. A
+            # second index entry with the same symbol but another header cannot
+            # safely contribute callable methods to this include contract.
+            if existing["header"] != source["header"]:
+                continue
             existing["functions"] = list(dict.fromkeys([*existing["functions"], *source["functions"]]))
+            details = {str(item.get("name") or ""): item for item in existing["function_details"]}
+            for item in source["function_details"]:
+                name = str(item.get("name") or "")
+                if name not in details or item.get("declarations"):
+                    details[name] = item
+            existing["function_details"] = list(details.values())
+            if source["parent"] and not existing["parent"]:
+                existing["parent"] = source["parent"]
             if source["capabilities"]:
                 existing["capabilities"] = source["capabilities"]
             existing_requirements = list((existing.get("retrieval") or {}).get("matched_requirements", []) or [])

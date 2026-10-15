@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from xml.etree import ElementTree as ET
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -23,6 +24,47 @@ def load_case() -> ChaosCaseConfig:
     payload = json.loads(path.read_text(encoding="utf-8"))
     payload["topology"]["roles"][1]["device_id"] = "android-001"
     return ChaosCaseConfig.model_validate(payload)
+
+
+def recorded_case() -> ChaosCaseConfig:
+    payload = load_case().model_dump(mode="json")
+    payload["faults"][0]["start_jitter_seconds"] = 0
+    payload["actions"].extend([
+        {
+            "action_id": "start_business_replay", "role_id": "client_a",
+            "at_seconds": 5, "action": "start_replay",
+            "parameters": {"recording_id": "business-recording", "wait_for_completion": False},
+        },
+        {
+            "action_id": "recovery_authority", "role_id": "server",
+            "at_seconds": 24, "action": "query_authority_pair",
+            "parameters": {
+                "client_role_id": "client_a", "fault_id": "client_a_loss", "phase": "recovery",
+            },
+        },
+    ])
+    return ChaosCaseConfig.model_validate(payload)
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 100.0
+
+    def __call__(self):
+        return self.now
+
+    def wait_until(self, deadline, context):
+        context.raise_if_cancelled()
+        self.now = max(self.now, deadline)
+
+
+class FakeRecordingAdapter:
+    def describe(self, recording_id):
+        return {
+            "recording_id": recording_id,
+            "map_name": load_case().map_name,
+            "duration_seconds": 40,
+        }
 
 
 class FakeTopologyRuntime:
@@ -153,6 +195,38 @@ class FakeActionExecutor:
         return []
 
 
+class EvidenceActionExecutor(FakeActionExecutor):
+    def execute(self, handle, action, artifact_dir, context):
+        result = super().execute(handle, action, artifact_dir, context)
+        result["action"] = action.action
+        if action.action == "start_replay":
+            result["receipt"] = {
+                "recording_id": action.parameters["recording_id"],
+                "duration_seconds": 40,
+                "completed_event": {"event": "replay_complete"},
+            }
+        elif action.action == "query_authority_pair":
+            result["receipt"] = {
+                **action.parameters,
+                "evidence_complete": True,
+                "passed": True,
+            }
+        return result
+
+
+class PerformanceEvidenceExecutor(FakeActionExecutor):
+    def execute(self, handle, action, artifact_dir, context):
+        result = super().execute(handle, action, artifact_dir, context)
+        if action.action == "stop_performance_fault":
+            fault_id = action.parameters["fault_id"]
+            result["fault_result"] = {"fault_id": fault_id, "restored": True}
+            result["assertion_result"] = {
+                "assertion_id": f"{fault_id}_restored",
+                "phase": "recovery", "passed": True,
+            }
+        return result
+
+
 class FailingActionExecutor(FakeActionExecutor):
     def execute(self, _handle, action, _artifact_dir, context):
         context.raise_if_cancelled()
@@ -203,15 +277,17 @@ class ChaosRunServiceTests(unittest.TestCase):
         return self.service.create_run(ChaosRunCreate(case=load_case(), priority=60))
 
     def execute_full(self, injector=None, assertions=None, actions=None):
+        timing = FakeClock()
         service = ChaosRunService(
             self.database, self.queue, self.runtime, self.root / "full",
             network_injector=injector or FakeNetworkInjector(),
-            action_executor=actions or FakeActionExecutor(),
+            action_executor=actions or EvidenceActionExecutor(),
             assertion_evaluator=assertions or FakeAssertionEvaluator(),
-            clock=lambda: 100.0,
-            wait_until=lambda _deadline, context: context.raise_if_cancelled(),
+            recording_adapter=FakeRecordingAdapter(),
+            clock=timing,
+            wait_until=timing.wait_until,
         )
-        created = service.create_run(ChaosRunCreate(case=load_case()))
+        created = service.create_run(ChaosRunCreate(case=recorded_case()))
         worker = ExecutionWorker(self.queue, worker_id="regression-worker")
         worker.register("chaos_run", service.execute_job)
         self.assertTrue(worker.run_once())
@@ -252,8 +328,10 @@ class ChaosRunServiceTests(unittest.TestCase):
 
     def test_cancel_keeps_partial_evidence_and_cleans_before_terminal(self):
         class Cancel(FakeActionExecutor):
-            def execute(self, *args, **kwargs):
-                raise ExecutionCancelled("user canceled")
+            def execute(self, handle, action, artifact_dir, context):
+                if action.action == "query_state":
+                    raise ExecutionCancelled("user canceled")
+                return super().execute(handle, action, artifact_dir, context)
         run = self.execute_full(TimelineNetworkInjector(), actions=Cancel())
         self.assertEqual(run["status"], "canceled")
         self.assertTrue(run["cancel_requested"])
@@ -458,8 +536,9 @@ class ChaosRunServiceTests(unittest.TestCase):
 
     def test_full_execution_marks_case_passed_after_actions_and_assertions(self):
         injector = FakeNetworkInjector()
-        actions = FakeActionExecutor()
+        actions = EvidenceActionExecutor()
         assertions = FakeAssertionEvaluator()
+        timing = FakeClock()
         service = ChaosRunService(
             self.database,
             self.queue,
@@ -468,10 +547,11 @@ class ChaosRunServiceTests(unittest.TestCase):
             network_injector=injector,
             action_executor=actions,
             assertion_evaluator=assertions,
-            clock=lambda: 100.0,
-            wait_until=lambda _deadline, context: context.raise_if_cancelled(),
+            recording_adapter=FakeRecordingAdapter(),
+            clock=timing,
+            wait_until=timing.wait_until,
         )
-        created = service.create_run(ChaosRunCreate(case=load_case()))
+        created = service.create_run(ChaosRunCreate(case=recorded_case()))
         worker = ExecutionWorker(self.queue, worker_id="full-chaos-worker")
         worker.register("chaos_run", service.execute_job)
 
@@ -482,13 +562,163 @@ class ChaosRunServiceTests(unittest.TestCase):
         self.assertEqual(run["result"]["execution_scope"], "full_chaos_case")
         self.assertEqual(run["result"]["outcome"], "passed")
         self.assertTrue(run["result"]["assertions_evaluated"])
-        self.assertEqual(actions.executed, ["client_a_state_probe"])
+        self.assertEqual(actions.executed, [
+            "start_business_replay", "client_a_state_probe", "recovery_authority",
+        ])
         self.assertEqual(assertions.phases[0], "steady_state")
-        self.assertCountEqual(assertions.phases, ["steady_state", "during_fault", "recovery"])
+        self.assertCountEqual(assertions.phases, ["steady_state", "during_fault", "recovery", "cooldown"])
+        self.assertGreaterEqual(run["result"]["fault_results"][0]["observed_duration_seconds"], 15)
+
+    def test_slow_action_preserves_fault_duration_and_cooldown(self):
+        timing = FakeClock()
+
+        class SlowReplay(EvidenceActionExecutor):
+            def execute(self, handle, action, artifact_dir, context):
+                if action.action == "start_replay":
+                    timing.now += 30
+                return super().execute(handle, action, artifact_dir, context)
+
+        class TimedInjector(FakeNetworkInjector):
+            def __init__(self):
+                super().__init__()
+                self.events = []
+
+            def start_fault(self, *args):
+                self.events.append(("start", timing.now))
+                return super().start_fault(*args)
+
+            def stop_fault(self, *args):
+                self.events.append(("stop", timing.now))
+                return super().stop_fault(*args)
+
+        injector = TimedInjector()
+        service = ChaosRunService(
+            self.database, self.queue, self.runtime, self.root / "delayed",
+            network_injector=injector, action_executor=SlowReplay(),
+            assertion_evaluator=FakeAssertionEvaluator(),
+            recording_adapter=FakeRecordingAdapter(),
+            clock=timing, wait_until=timing.wait_until,
+        )
+        run = service.create_run(ChaosRunCreate(case=recorded_case()))
+        service.execute_job({"run_id": run["id"]}, SimpleNamespace(raise_if_cancelled=lambda: None))
+        finished = service.get_run(run["id"])
+        self.assertEqual(finished["status"], "passed")
+        self.assertEqual(injector.events[1][1] - injector.events[0][1], 15)
+        self.assertGreaterEqual(timing.now - injector.events[1][1], 5)
+
+    def test_short_fault_receipt_cannot_produce_a_pass(self):
+        service = ChaosRunService(
+            self.database, self.queue, self.runtime, self.root / "short-fault",
+            network_injector=FakeNetworkInjector(), action_executor=EvidenceActionExecutor(),
+            assertion_evaluator=FakeAssertionEvaluator(),
+            recording_adapter=FakeRecordingAdapter(),
+            clock=lambda: 100.0,
+            wait_until=lambda _deadline, context: context.raise_if_cancelled(),
+        )
+        run = service.create_run(ChaosRunCreate(case=recorded_case()))
+        service.execute_job({"run_id": run["id"]}, SimpleNamespace(raise_if_cancelled=lambda: None))
+        finished = service.get_run(run["id"])
+        self.assertEqual(finished["status"], "inconclusive")
+        self.assertEqual(finished["result"]["short_faults"], ["client_a_loss"])
+        self.assertEqual(finished["result"]["missing_network_business_evidence"], [])
+
+    def test_network_case_without_recorded_business_evidence_is_inconclusive(self):
+        timing = FakeClock()
+        service = ChaosRunService(
+            self.database, self.queue, self.runtime, self.root / "no-business-evidence",
+            network_injector=FakeNetworkInjector(), action_executor=FakeActionExecutor(),
+            assertion_evaluator=FakeAssertionEvaluator(),
+            clock=timing, wait_until=timing.wait_until,
+        )
+        case = generate_chaos_case(ChaosCaseGenerateRequest())
+        run = service.create_run(ChaosRunCreate(case=case))
+        service.execute_job({"run_id": run["id"]}, SimpleNamespace(raise_if_cancelled=lambda: None))
+        finished = service.get_run(run["id"])
+        self.assertEqual(finished["status"], "inconclusive")
+        self.assertEqual(len(finished["result"]["missing_network_business_evidence"]), 1)
+
+    def test_control_preserves_observation_windows_without_injecting_fault(self):
+        timing = FakeClock()
+        injector = FakeNetworkInjector()
+        assertions = FakeAssertionEvaluator()
+        service = ChaosRunService(
+            self.database, self.queue, self.runtime, self.root / "matched-control",
+            network_injector=injector, action_executor=EvidenceActionExecutor(),
+            assertion_evaluator=assertions, recording_adapter=FakeRecordingAdapter(),
+            clock=timing, wait_until=timing.wait_until,
+        )
+        original = recorded_case()
+        control = service._control_case(original)
+        self.assertEqual(control.faults, original.faults)
+        self.assertEqual(control.assertions, original.assertions)
+        run = service.create_run(ChaosRunCreate(case=control), is_control=True)
+        service.execute_job({"run_id": run["id"]}, SimpleNamespace(raise_if_cancelled=lambda: None))
+        finished = service.get_run(run["id"])
+        self.assertEqual(finished["status"], "passed")
+        self.assertEqual(injector.started, [])
+        self.assertFalse(finished["result"]["faults_executed"])
+        self.assertEqual(finished["result"]["control_windows"][0]["duration_seconds"], 15)
+        self.assertCountEqual(assertions.phases, ["steady_state", "during_fault", "recovery", "cooldown"])
+
+    def test_control_skips_ue_fault_actions_but_keeps_observation_windows(self):
+        timing = FakeClock()
+        actions = FakeActionExecutor()
+        assertions = FakeAssertionEvaluator()
+        service = ChaosRunService(
+            self.database, self.queue, self.runtime, self.root / "ue-control",
+            network_injector=FakeNetworkInjector(), action_executor=actions,
+            assertion_evaluator=assertions, clock=timing, wait_until=timing.wait_until,
+        )
+        case = generate_chaos_case(ChaosCaseGenerateRequest(
+            topology="windows", business_profile="resource",
+            fault_chain=[{
+                "type": "game_thread_cpu", "target_role_id": "windows_client",
+                "intensity": 8, "duration_seconds": 2, "recovery_seconds": 2,
+            }],
+        ))
+        run = service.create_run(ChaosRunCreate(case=service._control_case(case)), is_control=True)
+        service.execute_job({"run_id": run["id"]}, SimpleNamespace(raise_if_cancelled=lambda: None))
+        finished = service.get_run(run["id"])
+        self.assertEqual(finished["status"], "passed")
+        self.assertFalse(any("performance_fault" in action_id for action_id in actions.executed))
+        self.assertEqual(finished["result"]["control_windows"][0]["duration_seconds"], 2)
+        self.assertCountEqual(assertions.phases, ["steady_state", "during_fault", "recovery", "cooldown"])
+
+    def test_cooldown_failure_changes_business_result(self):
+        class LateFailure(FakeAssertionEvaluator):
+            def evaluate_phase(self, *args, **kwargs):
+                results = super().evaluate_phase(*args, **kwargs)
+                if args[2] == "cooldown":
+                    for result in results:
+                        result["passed"] = False
+                        result["valid_sample_count"] = 1
+                return results
+
+        run = self.execute_full(assertions=LateFailure())
+        self.assertEqual(run["status"], "assertions_failed")
+        self.assertTrue(any(
+            item["phase"] == "cooldown" and not item["passed"]
+            for item in run["result"]["assertion_results"]
+        ))
+
+    def test_junit_reports_cleanup_failure_even_when_assertions_pass(self):
+        class Dirty(FakeNetworkInjector):
+            def restore_all(self, artifact_dir):
+                return ["network restoration unconfirmed"]
+
+        run = self.execute_full(Dirty())
+        suite = ET.fromstring(self.service.junit_xml(run["id"]))
+        self.assertEqual(run["status"], "cleanup_failed")
+        self.assertGreater(int(suite.attrib["errors"]), 0)
+        self.assertEqual(int(suite.attrib["skipped"]), 0)
+        queued = self.create()
+        queued_suite = ET.fromstring(self.service.junit_xml(queued["id"]))
+        self.assertGreater(int(queued_suite.attrib["errors"]), 0)
 
     def test_ue_performance_fault_runs_business_observation_during_and_after_fault(self):
         assertions = FakeAssertionEvaluator()
-        actions = FakeActionExecutor()
+        actions = PerformanceEvidenceExecutor()
+        timing = FakeClock()
         service = ChaosRunService(
             self.database,
             self.queue,
@@ -497,8 +727,8 @@ class ChaosRunServiceTests(unittest.TestCase):
             network_injector=FakeNetworkInjector(),
             action_executor=actions,
             assertion_evaluator=assertions,
-            clock=lambda: 100.0,
-            wait_until=lambda _deadline, context: context.raise_if_cancelled(),
+            clock=timing,
+            wait_until=timing.wait_until,
         )
         case = generate_chaos_case(ChaosCaseGenerateRequest(
             topology="windows",
@@ -519,22 +749,24 @@ class ChaosRunServiceTests(unittest.TestCase):
 
         run = service.get_run(created["id"])
         self.assertEqual(run["status"], "passed")
-        self.assertCountEqual(assertions.phases, ["steady_state", "during_fault", "recovery"])
+        self.assertCountEqual(assertions.phases, ["steady_state", "during_fault", "recovery", "cooldown"])
         self.assertTrue(any(item.fault_id and "game_thread_cpu" in item.fault_id for item in case.assertions))
 
     def test_failed_business_assertion_is_not_an_infrastructure_error(self):
+        timing = FakeClock()
         service = ChaosRunService(
             self.database,
             self.queue,
             self.runtime,
             self.root / "failed-assertion-artifacts",
             network_injector=FakeNetworkInjector(),
-            action_executor=FakeActionExecutor(),
+            action_executor=EvidenceActionExecutor(),
             assertion_evaluator=FakeAssertionEvaluator(passed=False),
-            clock=lambda: 100.0,
-            wait_until=lambda _deadline, context: context.raise_if_cancelled(),
+            recording_adapter=FakeRecordingAdapter(),
+            clock=timing,
+            wait_until=timing.wait_until,
         )
-        created = service.create_run(ChaosRunCreate(case=load_case()))
+        created = service.create_run(ChaosRunCreate(case=recorded_case()))
         worker = ExecutionWorker(self.queue, worker_id="assertion-chaos-worker")
         worker.register("chaos_run", service.execute_job)
 

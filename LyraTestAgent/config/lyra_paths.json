@@ -6,6 +6,10 @@
   "build_bat": "E:/unreal/UnrealEngine-release/Engine/Build/BatchFiles/Build.bat",
   "run_uat": "E:/unreal/UnrealEngine-release/Engine/Build/BatchFiles/RunUAT.bat",
   "execution_workspace_root": "E:/unreal/LyraAgentRuns",
+  "execution_reuse_editor_baseline": true,
+  "execution_disk_reserve_gib": 12,
+  "execution_max_worktree_gib": 8,
+  "execution_keep_completed": 5,
   "default_target": "LyraEditor",
   "default_platform": "Win64",
   "default_configuration": "Development"

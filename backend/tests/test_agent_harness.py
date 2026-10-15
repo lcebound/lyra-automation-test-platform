@@ -276,6 +276,27 @@ class AgentHarnessTests(unittest.TestCase):
         self.assertEqual(response.task.result["quality"]["verification"]["level"], "static_validated")
         self.assertTrue(response.task.result["quality"]["issues"])
 
+    def test_workspace_preflight_failure_keeps_patch_review_retryable(self):
+        record = AgentTaskRecord(
+            id="disk-preflight-failure",
+            message="fixture",
+            task_type="test_case_generation",
+            target_platforms=["windows"],
+            context={},
+            status=STATE_PATCH_REVIEW_REQUIRED,
+            patch="diff --git a/Test.cpp b/Test.cpp",
+            patch_guard={"status": "pass", "errors": []},
+        )
+        self.agent._records[record.id] = record
+        with patch(
+            "LyraTestAgent.tools.execution_workspace.prepare_execution_workspace",
+            side_effect=RuntimeError("Insufficient disk for isolated checkout"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Insufficient disk"):
+                self.agent.approve_patch(record.id, execute_build=True)
+        self.assertEqual(record.status, STATE_PATCH_REVIEW_REQUIRED)
+        self.assertFalse(record.human_review["patch_approved"])
+
     def test_transient_build_state_recovers_to_patch_review_after_restart(self):
         record = AgentTaskRecord(
             id="recover-build",

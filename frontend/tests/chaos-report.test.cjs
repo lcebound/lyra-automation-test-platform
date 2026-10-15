@@ -16,12 +16,31 @@ function harness() {
       .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;'),
     statusClass: (status) => status,
   });
+  const workloadStart = source.indexOf('function defaultFaultWorkload(');
+  vm.runInContext(source.slice(workloadStart, source.indexOf('function defaultChaosClientRole(', workloadStart)), context);
   vm.runInContext(renderSource, context);
   return { context, render(run) {
     context.renderChaosRuns([run]);
     return context.els.chaosRunList.innerHTML;
   } };
 }
+
+test('v2 report separates requested allocator rate from achieved workload', () => {
+  const html = harness().render({ id: 'memory-v2', status: 'passed', result: {
+    action_results: [{ action: 'stop_performance_fault', role_id: 'windows_client', receipt: {
+      fault_type: 'memory_churn', restored: true,
+      requested_fault: { workload: { allocation_mib_per_second: 128 } },
+      started_event: { actual_intensity: 8 },
+      stopped_event: { workload_evidence: { workload_version: 2, execution_thread: 'worker',
+        achieved_allocation_mib_per_second: 12, peak_live_bytes: 1048576,
+        allocation_count: 100, free_count: 100, stopped: true, released: true, failed: false } },
+    } }],
+  } });
+  assert.match(html, /分配预算 128 MiB\/s/);
+  assert.match(html, /申请 12\.00 MiB\/s/);
+  assert.match(html, /逻辑读写 0\.00 MiB\/s/);
+  assert.match(html, /工作已停止，资源已释放/);
+});
 
 test('cleanup failure shows business result separately and offers resource recovery', () => {
   const html = harness().render({ id: 'run-1', status: 'cleanup_failed', result: {
@@ -66,4 +85,17 @@ test('sample pagination displays raw values and a continuation control', () => {
   assert.match(html, /原始采样证据/);
   assert.match(html, /期望 true \/ 实际 false/);
   assert.match(html, /下一页采样/);
+});
+
+test('inconclusive network run explains missing business and duration evidence', () => {
+  const html = harness().render({ id: 'run-5', status: 'inconclusive', result: {
+    missing_network_business_evidence: ['loss-<unsafe>'],
+    short_faults: ['short-loss'],
+    short_control_windows: ['control-window'],
+  } });
+  assert.match(html, /业务链路证据不足/);
+  assert.match(html, /实际故障时长不足/);
+  assert.match(html, /对照观察窗口时长不足/);
+  assert.match(html, /loss-&lt;unsafe&gt;/);
+  assert.doesNotMatch(html, /<unsafe>/);
 });

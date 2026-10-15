@@ -6,6 +6,7 @@ import subprocess
 import sys
 import re
 from pathlib import Path
+from uuid import uuid4
 
 WORKSPACE = Path(__file__).resolve().parents[2]
 if str(WORKSPACE) not in sys.path:
@@ -32,22 +33,25 @@ def run_automation_test(
     timeout_seconds: int = 1800,
 ) -> dict[str, object]:
     config = json.loads(config_path.read_text(encoding="utf-8"))
-    workspace = config_path.resolve().parents[2]
+    workspace = config_path.resolve().parent if config.get("execution_source_project_root") else config_path.resolve().parents[2]
     log_dir = workspace / "LyraTestAgent" / "generated" / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     automation_name = cqtest_automation_name(test_name, patch_text)
     plan = infer_execution_plan(patch_text, similar_tests)
-    log_path = log_dir / f"{_safe_name(automation_name)}.log"
+    log_path = log_dir / f"{_safe_name(automation_name)}_{uuid4().hex[:8]}.log"
     command = [
         config["editor_cmd"],
         config["project_path"],
         *_context_args(patch_text),
         "-unattended",
+        "-buildmachine",
         "-nop4",
         "-NullRHI",
+        *([] if config.get("headless_audio_enabled") else ["-nosound"]),
         "-stdout",
         "-FullStdOutLogOutput",
-        f"-ExecCmds=Automation RunTests {automation_name}; Quit",
+        f"-ExecCmds=Automation RunTests {automation_name}",
+        "-TestExit=Automation Test Queue Empty",
         f"-ABSLOG={log_path}",
     ]
     result: dict[str, object] = {
@@ -198,11 +202,11 @@ def run_automation_discovery(
     timeout_seconds: int = 600,
 ) -> dict[str, object]:
     config = json.loads(config_path.read_text(encoding="utf-8"))
-    workspace = config_path.resolve().parents[2]
+    workspace = config_path.resolve().parent if config.get("execution_source_project_root") else config_path.resolve().parents[2]
     log_dir = workspace / "LyraTestAgent" / "generated" / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     automation_name = cqtest_automation_name(test_name, patch_text)
-    log_path = log_dir / f"automation_discovery_{_safe_name(automation_name)}.log"
+    log_path = log_dir / f"automation_discovery_{_safe_name(automation_name)}_{uuid4().hex[:8]}.log"
     command = [
         config["editor_cmd"],
         config["project_path"],
@@ -212,7 +216,10 @@ def run_automation_discovery(
         "-NullRHI",
         "-stdout",
         "-FullStdOutLogOutput",
-        "-ExecCmds=Automation List; Quit",
+        "-ExecCmds=Automation List",
+        "-TestExit=Automation Test Queue Empty",
+        "-buildmachine",
+        "-nosound",
         f"-ABSLOG={log_path}",
     ]
     result: dict[str, object] = {
@@ -251,12 +258,14 @@ def run_automation_discovery(
     if log_path.exists():
         log_text = log_path.read_text(encoding="utf-8", errors="ignore")
     output = "\n".join([completed.stdout or "", completed.stderr or "", log_text])
-    found = _automation_list_contains(output, automation_name)
+    listed = _automation_list_contains(output, automation_name)
+    found = completed.returncode == 0 and listed
     result.update(
         {
             "returncode": completed.returncode,
+            "listed": listed,
             "found": found,
-            "status": "found" if found else "not_found",
+            "status": "found" if found else "failed" if completed.returncode != 0 else "not_found",
             "stdout_tail": (completed.stdout or "")[-4000:],
             "stderr_tail": (completed.stderr or "")[-4000:],
         }
@@ -270,7 +279,10 @@ def _automation_list_contains(output: str, automation_name: str) -> bool:
         return False
     for line in output.splitlines():
         cleaned = line.strip().strip("'\"").lower()
-        if needle == cleaned or needle in cleaned:
+        if needle == cleaned:
+            return True
+        listed = re.search(r"LogAutomationCommandLine:\s+Display:\s*['\"]?([^'\"]+?)['\"]?\s*$", line)
+        if listed and listed.group(1).strip().lower() == needle:
             return True
     return False
 

@@ -46,8 +46,10 @@ class AgentTaskStore:
         payload: dict[str, Any],
         *,
         expected_version: int | None = None,
+        queue_lease: tuple[str, str, int] | None = None,
     ) -> int:
         with self._lock, self.database.connect() as connection:
+            self._assert_lease(connection, queue_lease)
             row = connection.execute(
                 "SELECT version FROM agent_orchestrator_tasks WHERE id = ?",
                 (task_id,),
@@ -92,6 +94,26 @@ class AgentTaskStore:
                 values.append(value)
         return values
 
+    def load(self, task_id: str) -> dict[str, Any] | None:
+        with self.database.connect() as connection:
+            row = connection.execute("SELECT payload, version FROM agent_orchestrator_tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            return None
+        return {**json.loads(str(row[0])), "record_version": int(row[1])}
+
+    @staticmethod
+    def _assert_lease(connection: Any, lease: tuple[str, str, int] | None) -> None:
+        if lease is None:
+            return
+        lock = " FOR UPDATE" if connection.dialect == "mysql" else ""
+        row = connection.execute(
+            "SELECT id FROM execution_jobs WHERE id = ? AND status = 'running' AND lease_owner = ? "
+            "AND fencing_token = ? AND lease_expires_at >= ?" + lock,
+            (*lease, datetime.now(timezone.utc).isoformat()),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("Worker 租约已失效，不能发布生成结果。")
+
     def append_checkpoint(
         self,
         task_id: str,
@@ -100,8 +122,10 @@ class AgentTaskStore:
         status: str,
         idempotency_key: str,
         payload: dict[str, Any],
+        queue_lease: tuple[str, str, int] | None = None,
     ) -> dict[str, Any]:
         with self._lock, self.database.connect() as connection:
+            self._assert_lease(connection, queue_lease)
             existing = connection.execute(
                 """
                 SELECT id, sequence, payload FROM agent_orchestrator_checkpoints

@@ -72,5 +72,10 @@ def anomaly_event(
             "evidence_pending": finding.get("evidence_pending", False),
             "rule": {"id": finding["rule_id"], "version": finding["rule_version"]},
             "requested_policy_profile": "bounded-diagnosis",
+            "test_ref": result.get("test_ref"),
+            "target_selector": {
+                "target_kind": context.get("target_kind"),
+                "environment_fingerprint": context.get("environment_fingerprint"),
+            },
         },
     }

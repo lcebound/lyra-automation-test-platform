@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 FUNC_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_:<>*&\s]+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
-SYMBOL_INDEX_SCHEMA_VERSION = 2
+SYMBOL_INDEX_SCHEMA_VERSION = 3
 _INDEX_BUILD_LOCK = threading.Lock()
 DEPENDENCY_START_RE = re.compile(r"(?:Public|Private)DependencyModuleNames\.AddRange")
 QUOTED_RE = re.compile(r'"([^"]+)"')
@@ -18,9 +18,9 @@ QUOTED_RE = re.compile(r'"([^"]+)"')
 def build_symbol_index(project_root: Path) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     symbols: list[dict[str, object]] = []
     dependencies: list[dict[str, object]] = []
-    source_by_stem = {path.stem: path for path in project_root.glob("Source/**/*.cpp")}
+    source_by_stem = {path.stem: path for pattern in ("Source/**/*.cpp", "Plugins/**/Source/**/*.cpp") for path in project_root.glob(pattern)}
 
-    for build_file in project_root.glob("Source/**/*.Build.cs"):
+    for build_file in (path for pattern in ("Source/**/*.Build.cs", "Plugins/**/Source/**/*.Build.cs") for path in project_root.glob(pattern)):
         text = build_file.read_text(encoding="utf-8", errors="ignore")
         module = build_file.stem.removesuffix(".Build")
         dependencies.append(
@@ -31,7 +31,7 @@ def build_symbol_index(project_root: Path) -> tuple[list[dict[str, object]], lis
             }
         )
 
-    for header in project_root.glob("Source/**/*.h"):
+    for header in (path for pattern in ("Source/**/*.h", "Plugins/**/Source/**/*.h") for path in project_root.glob(pattern)):
         text = header.read_text(encoding="utf-8", errors="ignore")
         rel = header.relative_to(project_root).as_posix()
         module = _module_from_path(rel)
@@ -114,7 +114,8 @@ def _symbol_index_rebuild_reason(project_root: Path, symbols_output: Path, depen
         return "symbol_index_invalid"
     if int(first_entry.get("schema_version") or 0) != SYMBOL_INDEX_SCHEMA_VERSION:
         return "symbol_index_schema_changed"
-    source_files = [*project_root.glob("Source/**/*.h"), *project_root.glob("Source/**/*.Build.cs")]
+    source_files = [path for pattern in ("Source/**/*.h", "Source/**/*.Build.cs", "Plugins/**/Source/**/*.h", "Plugins/**/Source/**/*.Build.cs")
+                    for path in project_root.glob(pattern)]
     newest_source = max((path.stat().st_mtime for path in source_files), default=0.0)
     if newest_source > min(symbols_output.stat().st_mtime, dependencies_output.stat().st_mtime):
         return "lyra_source_newer_than_index"
@@ -237,7 +238,7 @@ def _extract_type_functions(body: str, symbol: str) -> list[str]:
     return [item["name"] for item in _extract_type_function_details(body, symbol, "class")]
 
 
-def _extract_type_function_details(body: str, symbol: str, kind: str) -> list[dict[str, str]]:
+def _extract_type_function_details(body: str, symbol: str, kind: str) -> list[dict[str, object]]:
     blocked = {
         symbol,
         "GENERATED_BODY",
@@ -251,7 +252,7 @@ def _extract_type_function_details(body: str, symbol: str, kind: str) -> list[di
     }
     code = _strip_comments_preserve_layout(body)
     default_access = "public" if str(kind).lower() in {"struct", "ustruct"} else "private"
-    details: dict[str, dict[str, str]] = {}
+    details: dict[str, dict[str, object]] = {}
     for match in FUNC_RE.finditer(code):
         name = match.group(2)
         if name in blocked or name.startswith("GENERATED_"):
@@ -262,8 +263,17 @@ def _extract_type_function_details(body: str, symbol: str, kind: str) -> list[di
         labels = list(re.finditer(r"\b(public|protected|private)\s*:", code[: match.start(2)]))
         access = labels[-1].group(1) if labels else default_access
         current = details.get(name)
+        opening = match.end() - 1
+        closing = _matching_delimiter(code, opening, "(", ")")
+        declaration = ""
+        if closing >= opening:
+            prefix = re.split(r"[;{}]|\b(?:public|protected|private)\s*:", match.group(1))[-1].strip()
+            suffix = re.match(r"\s*(?:const\b|noexcept\b|override\b|final\b|\s)*", code[closing + 1:])
+            declaration = re.sub(r"\s+", " ", prefix + " " + code[match.start(2):closing + 1] + (suffix.group(0) if suffix else "")).strip()
         if current is None or (current["access"] != "public" and access == "public"):
-            details[name] = {"name": name, "access": access}
+            details[name] = {"name": name, "access": access, "declarations": [declaration] if declaration else []}
+        elif access == current["access"] and declaration and declaration not in current["declarations"]:
+            current["declarations"].append(declaration)
     return [details[name] for name in sorted(details)]
 
 

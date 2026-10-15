@@ -408,13 +408,15 @@ class CiPipelineServiceTests(unittest.TestCase):
                 self.service.verify_webhook_signature(body, "sha256=wrong")
             )
 
-    def test_webhook_signature_uses_project_default_secret(self):
+    def test_webhook_signature_rejects_missing_or_blank_secret(self):
         body = b"{}"
         digest = hmac.new(b"12345678", body, hashlib.sha256).hexdigest()
         with patch.dict("os.environ", {}, clear=True):
-            self.assertTrue(
+            self.assertFalse(
                 self.service.verify_webhook_signature(body, f"sha256={digest}")
             )
+        with patch.dict("os.environ", {"CI_WEBHOOK_SECRET": "  "}):
+            self.assertFalse(self.service.verify_webhook_signature(body, f"sha256={digest}"))
 
     def test_performance_quality_gate_detects_fps_regression(self):
         self.catalog.performance_summary = {

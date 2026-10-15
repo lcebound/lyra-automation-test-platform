@@ -25,9 +25,42 @@ def run_unreal_build(
     ]
     if module:
         command.append(f"-Module={module}")
+    if config.get("execution_source_project_root"):
+        command.append("-NoEngineChanges")
     result: dict[str, object] = {"command": command, "executed": execute, "module": module or ""}
     if not execute:
         return result
+    baseline = config.get("execution_editor_baseline")
+    build_marker = config_path.parent / ".lyra_target_module_build.json"
+    if module is None and target is None and isinstance(baseline, dict):
+        project_root = Path(str(config["project_root"]))
+        try:
+            marker = json.loads(build_marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            marker = {}
+        staged_files = baseline.get("files")
+        missing: list[str] = []
+        if isinstance(staged_files, list):
+            for entry in staged_files:
+                relative = Path(str(entry.get("path") or "")) if isinstance(entry, dict) else Path("")
+                if not relative.parts or relative.is_absolute() or ".." in relative.parts or not (project_root / relative).is_file():
+                    missing.append(str(relative))
+        if not isinstance(staged_files, list) or not staged_files or missing or not marker.get("module") or marker.get("project_root") != str(project_root):
+            result.update({"executed": False, "passed": False, "status": "baseline_not_ready", "missing_files": missing,
+                           "reason": "A successful target module build is required before using the staged baseline."})
+            return result
+        result.update({
+            "executed": False,
+            "passed": True,
+            "status": "staged_editor_baseline",
+            "baseline_bytes": baseline.get("bytes", 0),
+            "engine_build_id": baseline.get("engine_build_id", ""),
+            "target_module": marker["module"],
+            "note": "Target module compiled separately; other Editor modules use the staged baseline.",
+        })
+        return result
+    if module and isinstance(baseline, dict):
+        build_marker.unlink(missing_ok=True)
     try:
         completed = subprocess.run(
             command,
@@ -58,6 +91,8 @@ def run_unreal_build(
             "status": "passed" if completed.returncode == 0 else "failed",
         }
     )
+    if module and isinstance(baseline, dict) and result["passed"]:
+        build_marker.write_text(json.dumps({"module": module, "project_root": str(config["project_root"])}), encoding="utf-8")
     return result
 
 
@@ -78,7 +113,9 @@ def assess_build_scope(
     generated_name = Path(generated_file).name.lower()
     error_lines = [line.strip() for line in output.splitlines() if re.search(r"\berror\b|fatal error|LNK\d+", line, flags=re.I)]
     generated_error = any(generated_name and generated_name in line.lower() for line in error_lines)
-    if target_passed and full_passed:
+    if target_passed and full_passed and full_build.get("status") == "staged_editor_baseline":
+        scope = "target_module_plus_staged_baseline"
+    elif target_passed and full_passed:
         scope = "passed"
     elif not target_passed or generated_error:
         scope = "generated_target"
@@ -90,7 +127,9 @@ def assess_build_scope(
         "scope": scope,
         "target_module": target_module,
         "target_module_passed": target_passed,
-        "full_build_passed": full_passed,
+        "full_build_passed": full_passed and full_build.get("executed") is True,
+        "full_build_executed": full_build.get("executed") is True,
+        "staged_baseline_passed": full_build.get("status") == "staged_editor_baseline" and full_passed,
         "generated_file": generated_file,
         "generated_file_in_error": generated_error,
         "error_lines": error_lines[:20],

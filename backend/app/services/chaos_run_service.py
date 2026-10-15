@@ -586,12 +586,8 @@ class ChaosRunService:
         if run is None:
             raise KeyError(run_id)
         results = run["result"].get("assertion_results") or []
-        suite = ET.Element("testsuite", name=f"chaos:{run_id}", tests=str(max(1, len(results))))
+        suite = ET.Element("testsuite", name=f"chaos:{run_id}")
         failures = errors = skipped = 0
-        if not results:
-            case = ET.SubElement(suite, "testcase", name="experiment-evidence")
-            ET.SubElement(case, "skipped", message=run["result"].get("message", "No assertion evidence"))
-            skipped = 1
         for result in results:
             case = ET.SubElement(suite, "testcase", name=str(result.get("assertion_id") or "assertion"), classname=f"chaos.{result.get('phase') or 'unknown'}")
             if not result.get("evidence_complete", True) or result.get("valid_sample_count", 1) == 0:
@@ -601,6 +597,17 @@ class ChaosRunService:
                 failure = ET.SubElement(case, "failure", message=str(result.get("error") or "Assertion failed"))
                 failure.text = json.dumps(result, ensure_ascii=False)
                 failures += 1
+        status = run["status"]
+        if status == "assertions_failed" and failures == 0:
+            case = ET.SubElement(suite, "testcase", name="run-status", classname="chaos.run")
+            ET.SubElement(case, "failure", message="Chaos assertions failed without a failure result")
+            failures += 1
+        elif status != "passed" or not results:
+            case = ET.SubElement(suite, "testcase", name="run-status", classname="chaos.run")
+            message = str(run.get("error") or run["result"].get("message") or f"Chaos run status: {status}")
+            ET.SubElement(case, "error", message=message)
+            errors += 1
+        suite.set("tests", str(len(suite)))
         suite.set("failures", str(failures)); suite.set("errors", str(errors)); suite.set("skipped", str(skipped))
         return ET.tostring(suite, encoding="unicode", xml_declaration=True)
 
@@ -673,6 +680,7 @@ class ChaosRunService:
         run = self.get_run(run_id)
         if run is None:
             raise KeyError(f"Chaos run not found: {run_id}")
+        is_control = bool(run.get("is_control"))
         plan = ChaosPlan.model_validate(run["plan"])
         artifact_dir = Path(run["artifact_dir"])
         artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -684,6 +692,8 @@ class ChaosRunService:
         handle: ChaosTopologyHandle | None = None
         topology_manifest: dict[str, Any] = {}
         completed_faults: list[dict[str, Any]] = []
+        control_windows: list[dict[str, Any]] = []
+        fault_started_clock: dict[str, float] = {}
         action_results: list[dict[str, Any]] = []
         assertion_results: list[dict[str, Any]] = []
         observer_stop = threading.Event()
@@ -751,7 +761,7 @@ class ChaosRunService:
                         "resume_replay": 2,
                         "query_state": 3,
                         "query_authority_pair": 3,
-                        "stop_performance_fault": 4,
+                        "stop_performance_fault": -1,
                     }.get(action.action, 1)
                     events.append((action.at_seconds, action_priority, "action", action))
                 for fault in plan.faults:
@@ -759,16 +769,21 @@ class ChaosRunService:
                     events.append(
                         (
                             fault.planned_start_seconds + fault.duration_seconds,
-                            4,
+                            -1,
                             "fault_stop",
                             fault,
                         )
                     )
                 performance_observation_faults: dict[str, Any] = {}
+                schedule_delay = 0.0
                 for planned_at, _priority, event_type, item in sorted(
                     events, key=lambda event: (event[0], event[1], event[3].model_dump_json())
                 ):
-                    self.wait_until(timeline_origin + planned_at, context)
+                    deadline = timeline_origin + planned_at + schedule_delay
+                    if self.clock() > deadline:
+                        schedule_delay += self.clock() - deadline
+                        deadline = timeline_origin + planned_at + schedule_delay
+                    self.wait_until(deadline, context)
                     if event_type == "action":
                         if self.action_executor is not None:
                             performance_fault_id = str(
@@ -776,12 +791,40 @@ class ChaosRunService:
                                 or (item.parameters.get("fault") or {}).get("id")
                                 or ""
                             )
-                            if (
-                                full_execution
-                                and item.action == "stop_performance_fault"
-                                and performance_fault_id in fault_observation_stops
-                            ):
-                                fault_observation_stops[performance_fault_id].set()
+                            if is_control and item.action in {
+                                "start_performance_fault", "stop_performance_fault"
+                            }:
+                                if full_execution and item.action == "start_performance_fault":
+                                    payload = item.parameters.get("fault") or {}
+                                    observed_fault = SimpleNamespace(
+                                        fault_id=performance_fault_id,
+                                        duration_seconds=float(payload.get("duration_seconds") or 0),
+                                    )
+                                    performance_observation_faults[performance_fault_id] = observed_fault
+                                    fault_started_clock[performance_fault_id] = self.clock()
+                                    fault_observation_stops[performance_fault_id] = threading.Event()
+                                    observations.append(pool.submit(
+                                        self.assertion_evaluator.evaluate_phase,
+                                        handle, plan, "during_fault", artifact_dir, observer_context,
+                                        fault=observed_fault, phase_origin=self.clock(),
+                                        observation_seconds=observed_fault.duration_seconds,
+                                        stop_event=fault_observation_stops[performance_fault_id],
+                                    ))
+                                elif full_execution and performance_fault_id in performance_observation_faults:
+                                    fault_observation_stops[performance_fault_id].set()
+                                    control_windows.append({
+                                        "fault_id": performance_fault_id,
+                                        "duration_seconds": round(
+                                            self.clock() - fault_started_clock.pop(performance_fault_id), 3
+                                        ),
+                                    })
+                                    observations.append(pool.submit(
+                                        self.assertion_evaluator.evaluate_phase,
+                                        handle, plan, "recovery", artifact_dir, observer_context,
+                                        fault=performance_observation_faults[performance_fault_id],
+                                        phase_origin=self.clock(),
+                                    ))
+                                continue
                             message = (
                                 "正在执行录制动作"
                                 if item.action == "start_replay"
@@ -796,6 +839,14 @@ class ChaosRunService:
                                 handle, item, artifact_dir, context
                             )
                             action_results.append(action_result)
+                            if item.action == "start_performance_fault":
+                                fault_started_clock[performance_fault_id] = self.clock()
+                            elif item.action == "stop_performance_fault":
+                                duration = max(0.0, self.clock() - fault_started_clock.pop(performance_fault_id, self.clock()))
+                                if action_result.get("fault_result"):
+                                    action_result["fault_result"]["observed_duration_seconds"] = round(duration, 3)
+                                if performance_fault_id in fault_observation_stops:
+                                    fault_observation_stops[performance_fault_id].set()
                             if action_result.get("fault_result"):
                                 completed_faults.append(action_result["fault_result"])
                             if action_result.get("assertion_result"):
@@ -830,15 +881,18 @@ class ChaosRunService:
                     elif event_type == "fault_start":
                         self._set_progress(
                             run_id,
-                            "injecting_fault",
-                            f"正在注入 {item.type}：{item.fault_id}",
+                            "control_window" if is_control else "injecting_fault",
+                            f"正在观察无故障对照窗口：{item.fault_id}" if is_control
+                            else f"正在注入 {item.type}：{item.fault_id}",
                             58,
                         )
-                        started_by_fault[item.fault_id] = self.network_injector.start_fault(
-                            handle, plan, item, artifact_dir, context
-                        )
-                        self._update_recovery(run_id, "active", active_faults=sorted(started_by_fault), detail=f"故障已施加：{item.fault_id}")
+                        if not is_control:
+                            started_by_fault[item.fault_id] = self.network_injector.start_fault(
+                                handle, plan, item, artifact_dir, context
+                            )
+                            self._update_recovery(run_id, "active", active_faults=sorted(started_by_fault), detail=f"故障已施加：{item.fault_id}")
                         fault_started_at = self.clock()
+                        fault_started_clock[item.fault_id] = fault_started_at
                         fault_observation_stops[item.fault_id] = threading.Event()
                         if full_execution:
                             observations.append(pool.submit(
@@ -848,57 +902,70 @@ class ChaosRunService:
                                 observation_seconds=item.duration_seconds,
                                 stop_event=fault_observation_stops[item.fault_id],
                             ))
-                        link = next(
-                            link for link in plan.topology.links if link.link_id == item.link_id
-                        )
-                        started_by_fault[item.fault_id]["overlay"] = self._show_fault_overlay(
-                            handle,
-                            phase="active",
-                            fault_type=item.type,
-                            target_role_id=link.source_role_id,
-                            duration_seconds=item.duration_seconds,
-                            detail=" | ".join(
-                                f"{key}={value}"
-                                for key, value in item.parameters.model_dump(
-                                    exclude_none=True
-                                ).items()
-                            ) or f"direction={item.direction}",
-                            artifact_dir=artifact_dir,
-                        )
+                        if not is_control:
+                            link = next(
+                                link for link in plan.topology.links if link.link_id == item.link_id
+                            )
+                            started_by_fault[item.fault_id]["overlay"] = self._show_fault_overlay(
+                                handle,
+                                phase="active",
+                                fault_type=item.type,
+                                target_role_id=link.source_role_id,
+                                duration_seconds=item.duration_seconds,
+                                detail=" | ".join(
+                                    f"{key}={value}"
+                                    for key, value in item.parameters.model_dump(
+                                        exclude_none=True
+                                    ).items()
+                                ) or f"direction={item.direction}",
+                                artifact_dir=artifact_dir,
+                            )
                     else:
-                        self._set_progress(run_id, "recovering", "网络已恢复，正在验证恢复状态", 76)
+                        self._set_progress(run_id, "recovering", "正在验证恢复状态", 76)
+                        if is_control:
+                            control_windows.append({
+                                "fault_id": item.fault_id,
+                                "duration_seconds": round(
+                                    self.clock() - fault_started_clock.pop(item.fault_id), 3
+                                ),
+                            })
+                        else:
+                            stop_requested_at = self.clock()
+                            stopped = self.network_injector.stop_fault(item, artifact_dir, context)
+                            started = started_by_fault.pop(item.fault_id, {})
+                            self._update_recovery(run_id, "active", active_faults=sorted(started_by_fault), detail=f"故障已恢复：{item.fault_id}")
+                            observed_duration = max(0.0, stop_requested_at - fault_started_clock.pop(item.fault_id))
                         fault_observation_stops[item.fault_id].set()
-                        stopped = self.network_injector.stop_fault(item, artifact_dir, context)
-                        started = started_by_fault.pop(item.fault_id, {})
-                        self._update_recovery(run_id, "active", active_faults=sorted(started_by_fault), detail=f"故障已恢复：{item.fault_id}")
                         if full_execution:
                             observations.append(pool.submit(
                                 self.assertion_evaluator.evaluate_phase,
                                 handle, plan, "recovery", artifact_dir, observer_context,
                                 fault=item, phase_origin=self.clock(),
                             ))
-                        link = next(
-                            link for link in plan.topology.links if link.link_id == item.link_id
-                        )
-                        stopped["overlay"] = self._show_fault_overlay(
-                            handle,
-                            phase="recovery",
-                            fault_type=item.type,
-                            target_role_id=link.source_role_id,
-                            duration_seconds=3.0,
-                            detail="network restored; validating convergence",
-                            artifact_dir=artifact_dir,
-                        )
-                        completed_faults.append(
-                            {
-                                "fault_id": item.fault_id,
-                                "fault_type": item.type,
-                                "start_event": started.get("runtime_event", {}),
-                                "stop_event": stopped["runtime_event"],
-                                "start_overlay": started.get("overlay", []),
-                                "stop_overlay": stopped.get("overlay", []),
-                            }
-                        )
+                        if not is_control:
+                            link = next(
+                                link for link in plan.topology.links if link.link_id == item.link_id
+                            )
+                            stopped["overlay"] = self._show_fault_overlay(
+                                handle,
+                                phase="recovery",
+                                fault_type=item.type,
+                                target_role_id=link.source_role_id,
+                                duration_seconds=3.0,
+                                detail="network restored; validating convergence",
+                                artifact_dir=artifact_dir,
+                            )
+                            completed_faults.append(
+                                {
+                                    "fault_id": item.fault_id,
+                                    "fault_type": item.type,
+                                    "observed_duration_seconds": round(observed_duration, 3),
+                                    "start_event": started.get("runtime_event", {}),
+                                    "stop_event": stopped["runtime_event"],
+                                    "start_overlay": started.get("overlay", []),
+                                    "stop_overlay": stopped.get("overlay", []),
+                                }
+                            )
                 if full_execution:
                     self._set_progress(run_id, "finishing_replay", "正在等待录制动作完成", 88)
                     self.action_executor.finish_pending_replays(
@@ -908,11 +975,52 @@ class ChaosRunService:
                     observed_results = [observation.result() for observation in observations]
                     for observed in observed_results:
                         assertion_results.extend(observed)
+                    self._set_progress(run_id, "cooldown", "正在持续观察恢复后的业务状态", 92)
+                    cooldown_origin = self.clock()
+                    assertion_results.extend(self.assertion_evaluator.evaluate_phase(
+                        handle, self._cooldown_plan(plan), "cooldown", artifact_dir,
+                        context, phase_origin=cooldown_origin,
+                        observation_seconds=plan.cooldown_seconds,
+                    ))
+                    self.wait_until(cooldown_origin + plan.cooldown_seconds, context)
+                    network_evidence = self._network_business_evidence(
+                        plan, action_results, completed_faults, is_control=is_control
+                    )
+                    missing_network_evidence = [
+                        item["fault_id"] for item in network_evidence if not item["complete"]
+                    ]
+                    expected_windows = [
+                        (fault.fault_id, fault.duration_seconds) for fault in plan.faults
+                    ] + [
+                        (str((action.parameters.get("fault") or {}).get("id") or ""),
+                         float((action.parameters.get("fault") or {}).get("duration_seconds") or 0))
+                        for action in plan.actions if action.action == "start_performance_fault"
+                    ]
+                    short_faults = [
+                        fault_id for fault_id, expected_seconds in expected_windows
+                        if not is_control and not any(
+                            completed.get("fault_id") == fault_id
+                            and self._duration_satisfied(
+                                expected_seconds, completed.get("observed_duration_seconds", 0)
+                            )
+                            for completed in completed_faults
+                        )
+                    ]
+                    short_control_windows = [
+                        fault_id for fault_id, expected_seconds in expected_windows
+                        if is_control and not any(
+                            window.get("fault_id") == fault_id
+                            and self._duration_satisfied(
+                                expected_seconds, window.get("duration_seconds", 0)
+                            )
+                            for window in control_windows
+                        )
+                    ]
                     assertions_passed = bool(assertion_results) and all(item["passed"] for item in assertion_results)
                     status = "passed" if assertions_passed else "assertions_failed"
                     evaluated_ids = {item["assertion_id"] for item in assertion_results}
                     missing_assertions = sorted({item.assertion_id for item in plan.assertions} - evaluated_ids)
-                    evidence_missing = missing_assertions or any(
+                    evidence_missing = missing_assertions or missing_network_evidence or short_faults or short_control_windows or any(
                         item.get("valid_sample_count", 1) == 0 or not item.get("evidence_complete", True)
                         for item in assertion_results
                     )
@@ -922,9 +1030,15 @@ class ChaosRunService:
                         "execution_scope": "full_chaos_case",
                         "outcome": "passed" if assertions_passed else "failed",
                         "topology_ready": True,
-                        "faults_executed": True,
+                        "faults_executed": not is_control,
+                        "is_control": is_control,
                         "fault_count": len(completed_faults),
                         "fault_results": completed_faults,
+                        "control_windows": control_windows,
+                        "network_business_evidence": network_evidence,
+                        "missing_network_business_evidence": missing_network_evidence,
+                        "short_faults": short_faults,
+                        "short_control_windows": short_control_windows,
                         "actions_executed": True,
                         "action_count": len(action_results),
                         "action_results": action_results,
@@ -947,15 +1061,17 @@ class ChaosRunService:
                         ),
                     }
                     if evidence_missing:
-                        result.update(outcome="inconclusive", message="缺少有效采样或必要断言，无法判定业务结果")
+                        result.update(outcome="inconclusive", message="缺少有效采样、完整故障时长或业务链路证据，无法判定业务结果")
                 else:
-                    status = "faults_executed"
+                    status = "topology_validated" if is_control else "faults_executed"
                     result = {
                         "execution_scope": "fault_injection_only",
                         "topology_ready": True,
-                        "faults_executed": True,
+                        "faults_executed": not is_control,
+                        "is_control": is_control,
                         "fault_count": len(completed_faults),
                         "fault_results": completed_faults,
+                        "control_windows": control_windows,
                         "actions_executed": False,
                         "assertions_evaluated": False,
                         "message": (
@@ -999,6 +1115,13 @@ class ChaosRunService:
             cleanup_errors = self._cleanup(handle, artifact_dir, getattr(interrupted, "cleanup_errors", []))
             result["cleanup_errors"] = cleanup_errors
             result["cleanup_status"] = "failed" if cleanup_errors else "completed"
+            result["fault_reports"] = [
+                item["receipt"]["fault_report"] for item in action_results
+                if item.get("receipt", {}).get("fault_report")
+            ]
+            for fault_report in self._read_jsonl(artifact_dir / "fault_execution_reports.jsonl"):
+                if not any(item.get("fault_id") == fault_report.get("fault_id") for item in result["fault_reports"]):
+                    result["fault_reports"].append(fault_report)
             result["experiment_validity"] = "valid" if status in {"passed", "assertions_failed"} else "inconclusive"
             result["business_outcome"] = ("passed" if status == "passed" else
                                            "failed" if status == "assertions_failed" else "inconclusive")
@@ -1140,29 +1263,110 @@ class ChaosRunService:
                 )
 
     @staticmethod
+    def _duration_satisfied(expected_seconds: float, observed_seconds: float) -> bool:
+        expected = float(expected_seconds)
+        observed = float(observed_seconds)
+        return (
+            expected > 0
+            and observed >= 0
+            and observed + min(0.05, expected * 0.01) >= expected
+        )
+
+    @staticmethod
     def _control_case(case: ChaosCaseConfig) -> ChaosCaseConfig:
-        """Create a no-fault baseline / control while retaining the same topology and replay."""
+        """Keep matching observation windows; the run flag suppresses injection."""
         payload = case.model_dump(mode="json")
         payload["case_id"] = f"{case.case_id[:55]}_control"
-        payload["name"] = f"{case.name}（无故障基线）"
-        payload["faults"] = []
-        payload["actions"] = [
-            action for action in payload["actions"]
-            if action.get("action") not in {"start_performance_fault", "stop_performance_fault"}
-        ]
-        assertions = [item for item in payload["assertions"] if item.get("phase") == "steady_state"]
-        if not assertions:
-            source = dict(payload["assertions"][0])
-            source.update(
-                assertion_id="control_steady_state",
-                phase="steady_state",
-                fault_id=None,
-                within_seconds=None,
-                stable_for_seconds=0,
-            )
-            assertions = [source]
-        payload["assertions"] = assertions
+        payload["name"] = f"{case.name[:245]}（无故障基线）"
         return ChaosCaseConfig.model_validate(payload)
+
+    @staticmethod
+    def _cooldown_plan(plan: ChaosPlan) -> ChaosPlan:
+        assertions = []
+        seen: set[tuple[str, str | None, str, str]] = set()
+        used_ids = {assertion.assertion_id for assertion in plan.assertions}
+        for assertion in plan.assertions:
+            if assertion.phase == "cooldown":
+                assertions.append(assertion)
+                seen.add((
+                    assertion.observer_role_id, assertion.subject_role_id,
+                    assertion.metric, assertion.operator,
+                ))
+        for assertion in sorted(
+            (item for item in plan.assertions if item.phase in {"recovery", "steady_state"}),
+            key=lambda item: item.phase != "recovery",
+        ):
+            key = (
+                assertion.observer_role_id, assertion.subject_role_id,
+                assertion.metric, assertion.operator,
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            candidate_index = len(assertions) + 1
+            candidate_id = f"cooldown_auto_{candidate_index:03d}"
+            while candidate_id in used_ids:
+                candidate_index += 1
+                candidate_id = f"cooldown_auto_{candidate_index:03d}"
+            used_ids.add(candidate_id)
+            assertions.append(assertion.model_copy(update={
+                "assertion_id": candidate_id,
+                "phase": "cooldown", "fault_id": None,
+                "within_seconds": None, "stable_for_seconds": 0,
+            }))
+        return plan.model_copy(update={"assertions": assertions})
+
+    @staticmethod
+    def _network_business_evidence(
+        plan: ChaosPlan,
+        action_results: list[dict[str, Any]],
+        completed_faults: list[dict[str, Any]],
+        *, is_control: bool,
+    ) -> list[dict[str, Any]]:
+        links = {link.link_id: link for link in plan.topology.links}
+        planned_actions = {action.action_id: action for action in plan.actions}
+        evidence = []
+        for fault in plan.faults:
+            source_role_id = links[fault.link_id].source_role_id
+            fault_end = fault.planned_start_seconds + fault.duration_seconds
+            replay_confirmed = any(
+                (action := planned_actions.get(str(result.get("action_id")))) is not None
+                and action.action == "start_replay"
+                and action.role_id == source_role_id
+                and action.at_seconds <= fault.planned_start_seconds
+                and action.parameters.get("recording_id")
+                and (receipt := result.get("receipt") or {}).get("recording_id")
+                and receipt.get("completed_event", {}).get("event") == "replay_complete"
+                and action.at_seconds + float(receipt.get("duration_seconds") or 0) >= fault_end
+                for result in action_results
+            )
+            authority_confirmed = any(
+                result.get("action") == "query_authority_pair"
+                and (receipt := result.get("receipt") or {}).get("client_role_id") == source_role_id
+                and receipt.get("fault_id") == fault.fault_id
+                and receipt.get("phase") == "recovery"
+                and receipt.get("evidence_complete") is True
+                and receipt.get("passed") is True
+                for result in action_results
+            )
+            traffic_confirmed = True
+            if fault.type == "bandwidth_limit" and not is_control:
+                traffic_confirmed = any(
+                    result.get("fault_id") == fault.fault_id
+                    and sum(
+                        int((result.get("stop_event") or {}).get("traffic", {}).get(key) or 0)
+                        for key in ("upstream_observed_packets", "downstream_observed_packets")
+                    ) > 0
+                    for result in completed_faults
+                )
+            evidence.append({
+                "fault_id": fault.fault_id,
+                "replay_confirmed": bool(replay_confirmed),
+                "authority_confirmed": authority_confirmed,
+                "traffic_confirmed": traffic_confirmed,
+                "complete": bool(replay_confirmed and authority_confirmed and traffic_confirmed),
+            })
+        return evidence
 
     def _environment_snapshot(self, plan: ChaosPlan) -> dict[str, Any]:
         return {

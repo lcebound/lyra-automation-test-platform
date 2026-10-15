@@ -31,12 +31,12 @@ SEMANTIC_TERMS: dict[str, tuple[str, ...]] = {
         "damage", "damages", "loseshealth", "loses health", "health decrease", "health reduced",
         "伤害", "扣血", "掉血", "生命值下降",
     ),
-    "inventory": ("inventory", "equipment", "背包", "物品栏", "装备"),
+    "inventory": ("inventory", "equipment", "equipweapon", "背包", "物品栏", "装备"),
     "gameplay_tag": ("gameplaytag", "gameplay tag", "abilitysystem", "标签"),
 }
 
 NEGATION_PREFIXES = (
-    "不", "不要", "无需", "不需要", "禁止",
+    "不", "不能", "无法", "不可", "未能", "不允许", "不要", "无需", "不需要", "禁止",
     "not ", "without ", "do not ", "does not ", "must not ",
 )
 _ASCII = re.compile(r"^[a-z0-9_ :.-]+$")
@@ -116,6 +116,7 @@ def _term_matches(text: str, term: str):
             "weaponfire", "fireweapon", "fireactions", "ia_weapon_fire",
             "dropweapon", "discardweapon", "unequipitem", "removeitem", "pickuprifle",
             "collectitem", "loseshealth", "gameplaytag", "abilitysystem", "isfalling",
+            "equipweapon",
             "iscrouched", "iscrouching", "ismovingonground", "capsuleheight", "getactorlocation",
             "getvelocity", "size2d", "sizesquared2d", "distsquared2d", "dist2d", "move_falling",
         }:

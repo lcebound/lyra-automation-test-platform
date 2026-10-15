@@ -1,15 +1,35 @@
 param(
     [string]$HostAddress = "127.0.0.1",
     [int]$Port = 18080,
+    [string]$AgentUrl = $env:GAME_TEST_AGENT_URL,
+    [ValidateRange(1, 65535)]
+    [int]$McpPort = 8010,
+    [string]$McpPython = $env:LYRA_MCP_PYTHON,
+    [switch]$SkipMcp,
     [switch]$Production
 )
 
 $ErrorActionPreference = "Stop"
+if (-not $SkipMcp -and $McpPort -eq $Port) {
+    throw 'Backend and MCP must use different ports.'
+}
 $env:LYRA_PROCESS_ROLE = 'api'
+if (-not $AgentUrl) {
+    $AgentUrl = 'http://127.0.0.1:8080'
+}
+$env:GAME_TEST_AGENT_URL = $AgentUrl.TrimEnd('/')
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $backend = Join-Path $root "backend"
 $python = Join-Path $backend ".venv\Scripts\python.exe"
+
+function Start-BackendMcp {
+    if ($SkipMcp) { return }
+    $mcpBackendHost = if ($HostAddress -in @('0.0.0.0', '::')) { '127.0.0.1' } else { $HostAddress }
+    $mcpBackendUrl = [UriBuilder]::new('http', $mcpBackendHost, $Port).Uri.GetLeftPart([UriPartial]::Authority)
+    & (Join-Path $root 'scripts/start_platform_mcp.ps1') `
+        -Root $root -BackendUrl $mcpBackendUrl -Port $McpPort -PythonPath $McpPython | Out-Null
+}
 
 function Test-BackendPortBindable([string]$Address, [int]$CandidatePort) {
     $candidateAddress = switch ($Address) {
@@ -46,7 +66,7 @@ if (-not (Test-Path -LiteralPath $python)) {
 
 $dependencyProbe = @'
 import importlib.util
-modules = ('fastapi', 'uvicorn', 'pydantic', 'yaml', 'sqlalchemy', 'pymysql', 'PIL')
+modules = ('fastapi', 'uvicorn', 'pydantic', 'yaml', 'sqlalchemy', 'pymysql', 'PIL', 'cryptography')
 missing = [name for name in modules if importlib.util.find_spec(name) is None]
 if missing:
     print(','.join(missing))
@@ -62,7 +82,6 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 . (Join-Path $root 'scripts\ensure_mysql.ps1') -Root $root
-$env:CI_WEBHOOK_SECRET = '12345678'
 if ($Production) {
     . (Join-Path $root 'scripts\production_preflight.ps1')
     $env:LYRA_WORKER_MODE = 'external'
@@ -92,6 +111,7 @@ if ($listener) {
         $existingBackend = $false
     }
     if ($existingBackend) {
+        Start-BackendMcp
         Write-Host "Backend is already running on port $Port (process $($listener.OwningProcess))."
         Write-Host "Open: http://$probeHost`:$Port/ui/"
         exit 0
@@ -107,7 +127,7 @@ Write-Host "Starting backend..."
 Write-Host "Open: http://$HostAddress`:$Port/ui/"
 Write-Host "Docs: http://$HostAddress`:$Port/docs"
 $env:LYRA_BACKEND_PORT = [string]$Port
-Write-Host "CI webhook: fixed HMAC secret compatibility enabled"
+Write-Host "CI webhook: HMAC signature verification enabled"
 if ($HostAddress -notin @("127.0.0.1", "localhost", "::1") -and -not $env:LYRA_API_TOKEN) {
     throw "LYRA_API_TOKEN must be configured when exposing the backend beyond localhost."
 }
@@ -118,5 +138,14 @@ if ($env:LYRA_API_TOKEN) {
 }
 Write-Host ""
 
+# The companion is also ensured when reusing an already running backend above.
+Start-BackendMcp
+
 Set-Location -LiteralPath $backend
+# Backend routes also import the sibling LyraTestAgent package.
+$env:PYTHONPATH = if ($env:PYTHONPATH) {
+    "$root$([IO.Path]::PathSeparator)$($env:PYTHONPATH)"
+} else {
+    $root
+}
 & $python -m uvicorn app.main:app --host $HostAddress --port $Port

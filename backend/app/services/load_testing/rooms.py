@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import time
@@ -10,6 +11,7 @@ from typing import Any, Callable
 
 from app.services.load_testing.runtime import LocalLoadNodeRuntime, RuntimeSample
 from app.services.load_testing.schemas import LoadScenarioDefinition
+from app.services.load_testing.preflight import LoadPreflightError
 
 
 @dataclass
@@ -100,7 +102,6 @@ class LocalRoomServerManager:
                     "-nullrhi",
                     "-nosound",
                     "-unattended",
-                    "-log",
                     "-stdout",
                     "-FullStdOutLogOutput",
                     f"-abslog={log_path.resolve()}",
@@ -122,6 +123,7 @@ class LocalRoomServerManager:
                         stdout=log_handle,
                         stderr=subprocess.STDOUT,
                         text=True,
+                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                     )
                 except Exception:
                     log_handle.close()
@@ -149,7 +151,7 @@ class LocalRoomServerManager:
                     )
                 if self.bridge is not None and self.bridge_ws_url:
                     self._wait_bridge_ready(room, topology.startup_timeout_seconds, cancel_check)
-                    self._verify_native_bots(room, topology.startup_timeout_seconds)
+                    self._wait_world_ready(room, topology.startup_timeout_seconds, cancel_check)
             return list(self.rooms)
         except Exception:
             self.stop_all()
@@ -204,7 +206,31 @@ class LocalRoomServerManager:
             f"{timeout_seconds:g}s; see {room.log_path}"
         )
 
-    def _verify_native_bots(self, room: ManagedRoom, timeout_seconds: float) -> None:
+    def _wait_world_ready(self, room: ManagedRoom, timeout_seconds: float, cancel_check: Callable[[], None] | None) -> None:
+        deadline = self.clock() + timeout_seconds
+        expected_map = self.definition.target.map_name.rsplit("/", 1)[-1]
+        while self.clock() < deadline:
+            if cancel_check:
+                cancel_check()
+            if room.process.poll() is not None:
+                raise RuntimeError(f"{room.room_id} server exited before its world became ready; see {room.log_path}")
+            try:
+                state = self.bridge.query_state(room.bridge_device_id, ["world.map_name", "world.begun_play"], timeout_seconds=0.5)
+                world = state.get("world") or {}
+                if world.get("begun_play") is True and str(world.get("map_name") or "").rsplit("/", 1)[-1] == expected_map:
+                    room.readiness_evidence = "replay_bridge_world_ready"
+                    return
+            except RuntimeError:
+                pass
+            self.sleep(0.1)
+        raise RuntimeError(f"{room.room_id} server world did not become ready; see {room.log_path}")
+
+    def verify_native_bots(self, index: int, cancel_check: Callable[[], None] | None = None) -> None:
+        # prepare_test requires a human controller. Invoke it while the probe
+        # client is in-game, rather than blocking server startup on that client.
+        if cancel_check:
+            cancel_check()
+        room = self.rooms[index]
         prepare = getattr(self.bridge, "prepare_test_environment", None)
         if not callable(prepare):
             return
@@ -213,8 +239,9 @@ class LocalRoomServerManager:
             {
                 "seed": self.definition.topology.random_seed,
                 "bot_count": room.native_bots,
+                "refill_ammo": False,
             },
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=self.definition.topology.startup_timeout_seconds,
         )
         actual = event.get("bot_count")
         if actual is None:
@@ -248,10 +275,12 @@ class MultiRoomLoadNodeRuntime:
         bridge_ws_url: str = "",
         child_factory: Callable[[Path, LoadScenarioDefinition, int], LocalLoadNodeRuntime]
         | None = None,
+        room_verifier: Callable[[int], None] | None = None,
     ) -> None:
         if len(room_addresses) != definition.topology.room_count:
             raise ValueError("room_addresses must match topology.room_count")
         self.definition = definition
+        self.room_verifier = room_verifier
         self.capacity_per_room = definition.topology.headless_capacity_per_room
         self.children: list[LocalLoadNodeRuntime] = []
         offset = 0
@@ -275,6 +304,7 @@ class MultiRoomLoadNodeRuntime:
                     bridge=bridge,
                     bridge_ws_url=bridge_ws_url,
                     bot_id_offset=offset,
+                    bridge_device_prefix=f"load-{artifact_dir.name}-room-{index + 1:03d}",
                 )
             )
             self.children.append(child)
@@ -291,6 +321,21 @@ class MultiRoomLoadNodeRuntime:
         if any(value > self.capacity_per_room for value in distribution):
             raise RuntimeError("Headless BotClient target exceeds a room's available player slots")
         return distribution
+
+    def preflight(self, cancel_check: Callable[[], None], sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
+        probes: list[dict[str, Any]] = []
+        for index, child in enumerate(self.children, start=1):
+            try:
+                result = child.preflight(cancel_check, sleep, before_disconnect=lambda: self.room_verifier(index - 1)) if self.room_verifier else child.preflight(cancel_check, sleep)
+            except LoadPreflightError as exc:
+                for probe in exc.evidence.get("probes", []):
+                    probe["room_id"] = f"room-{index:03d}"
+                exc.evidence["probes"] = probes + exc.evidence.get("probes", [])
+                raise
+            for probe in result.get("probes", []):
+                probe["room_id"] = f"room-{index:03d}"
+                probes.append(probe)
+        return {"probes": probes}
 
     def set_target(self, target_users: int) -> None:
         for child, desired in zip(self.children, self.distribute(target_users), strict=True):
@@ -311,11 +356,23 @@ class MultiRoomLoadNodeRuntime:
             latencies_ms=[latency for sample in samples for latency in sample.latencies_ms],
             node_metrics={
                 "room_count": len(samples),
+                "waiting_respawn_bot_count": sum(int(sample.node_metrics.get("waiting_respawn_bot_count") or 0) for sample in samples),
+                "bot_failure_details": [
+                    {**failure, "room_id": f"room-{index:03d}"}
+                    for index, sample in enumerate(samples, start=1)
+                    for failure in sample.node_metrics.get("bot_failure_details", [])
+                ],
                 "bot_process_count": sum(
                     int(sample.node_metrics.get("bot_process_count") or 0) for sample in samples
                 ),
                 "connected_bot_count": sum(
                     int(sample.node_metrics.get("connected_bot_count") or 0) for sample in samples
+                ),
+                "bridge_connected_bot_count": sum(
+                    int(sample.node_metrics.get("bridge_connected_bot_count") or 0) for sample in samples
+                ),
+                "server_joined_bot_count": sum(
+                    int(sample.node_metrics.get("server_joined_bot_count") or 0) for sample in samples
                 ),
                 "behavior_bot_count": sum(
                     int(sample.node_metrics.get("behavior_bot_count") or 0) for sample in samples

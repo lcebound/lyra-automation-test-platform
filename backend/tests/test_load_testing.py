@@ -3,6 +3,9 @@ from __future__ import annotations
 import tempfile
 import unittest
 import json
+import time
+import socket
+from unittest.mock import patch
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -12,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from app.api.load_testing import create_load_testing_router
 from app.database import Database
-from app.services.execution_queue import ExecutionContext, PersistentExecutionQueue
+from app.services.execution_queue import ExecutionCancelled, ExecutionContext, PersistentExecutionQueue
 from app.services.load_testing.metrics import LatencyHistogram, aggregate_metric_windows
 from app.services.load_testing.capacity import build_capacity_report, evaluate_phase
 from app.services.load_testing.diagnosis import diagnose_capacity
@@ -31,6 +34,13 @@ from app.services.load_testing.schemas import (
     LoadShardComplete,
 )
 from app.services.load_testing.service import LoadTestingService
+from app.services.load_testing.preflight import LoadPreflightError, valid_server_metrics
+from app.services.load_testing.environment import local_udp_port_state
+
+
+def preflight_server_metrics(_run_id, phase_name):
+    # Some capacity tests deliberately exercise missing phase resource evidence.
+    return {"cpu_percent": 10, "action_attempt_count": 0, "action_success_count": 0} if phase_name == "__preflight__" else {}
 
 
 def scenario_payload(executor: str = "simulated") -> dict:
@@ -49,9 +59,22 @@ def scenario_payload(executor: str = "simulated") -> dict:
             "sample_interval_seconds": 1,
             "bot_start_interval_seconds": 0,
             "reserve_factor": 0.75,
+            "minimum_capacity_hold_seconds": 1,
         },
         "runtime": {"startup_grace_seconds": 0},
     }
+
+
+def capacity_scenario_payload(executor: str = "unreal_headless") -> dict:
+    payload = scenario_payload(executor)
+    payload["phases"] = [
+        {"name": "ramp", "target_users": 2, "duration_seconds": 1},
+        {"name": "hold-2", "target_users": 2, "duration_seconds": 1},
+        {"name": "load-4", "target_users": 4, "duration_seconds": 1},
+        {"name": "hold-4", "target_users": 4, "duration_seconds": 1},
+        {"name": "cooldown", "target_users": 0, "duration_seconds": 1},
+    ]
+    return payload
 
 
 class FakeRealRuntime:
@@ -64,6 +87,10 @@ class FakeRealRuntime:
     def set_target(self, target: int) -> None:
         self.target = target
 
+    def preflight(self, cancel_check, sleep) -> dict:
+        cancel_check()
+        return {"probes": [{"status": "passed", "checks": []}]}
+
     def sample(self, target: int) -> RuntimeSample:
         return RuntimeSample(
             target_users=target,
@@ -73,6 +100,11 @@ class FakeRealRuntime:
             success_count=target,
             failure_count=0,
             latencies_ms=[25 for _ in range(target)],
+            node_metrics={
+                "action_attempt_count": target,
+                "action_success_count": target,
+                "action_outcomes_source": "server",
+            },
         )
 
     def stop_all(self) -> None:
@@ -82,15 +114,15 @@ class FakeRealRuntime:
 class FakeSlowRuntime(FakeRealRuntime):
     def sample(self, target: int) -> RuntimeSample:
         sample = super().sample(target)
-        sample.latencies_ms = [5000 for _ in range(target)]
+        sample.latencies_ms = [60000 for _ in range(target)]
         return sample
 
 
 class FakeCapacityLimitRuntime(FakeRealRuntime):
     def sample(self, target: int) -> RuntimeSample:
         sample = super().sample(target)
-        sample.latencies_ms = [5000 if target >= 4 else 25 for _ in range(target)]
-        sample.node_metrics = {"cpu_percent": 45, "memory_percent": 55}
+        sample.latencies_ms = [60000 if target >= 4 else 25 for _ in range(target)]
+        sample.node_metrics.update({"cpu_percent": 45, "memory_percent": 55})
         return sample
 
 
@@ -150,6 +182,14 @@ class FakeReplayBridge:
 
     def clear_events(self, device_id):
         return None
+
+    def query_state(self, device_id, fields, timeout_seconds=5):
+        return {
+            "world": {"map_name": "L_LyraFrontEnd" if any(payload.get("action") == "travel" for _, payload in self.sent) else "Test", "begun_play": True},
+            "player": {"ready": True, "has_authority": False, "player_id": 1,
+                       "position": {"x": 0, "y": 0}, "weapon": "Rifle",
+                       "weapon_equipped": True, "ammo_available": True, "ammo": 30},
+        }
 
     def send(self, device_id, payload, timeout_seconds=10):
         self.sent.append((device_id, payload))
@@ -298,9 +338,10 @@ class LoadTestingTests(unittest.TestCase):
             self.queue,
             root / "load-runs-real",
             runtime_factory=lambda *_args: FakeRealRuntime(),
+            server_metrics_provider=preflight_server_metrics,
             sleep=lambda _seconds: None,
         )
-        definition = LoadScenarioDefinition.model_validate(scenario_payload("unreal_headless"))
+        definition = LoadScenarioDefinition.model_validate(capacity_scenario_payload())
         scenario = service.create_scenario(LoadScenarioCreate(definition=definition))
         service.create_run(LoadRunCreate(scenario_id=scenario["id"]))
         job = self.queue.claim("real-worker", {"load_test_run"})
@@ -309,6 +350,98 @@ class LoadTestingTests(unittest.TestCase):
         self.assertTrue(report["official"])
         self.assertEqual(report["safe_capacity"], 4)
         self.assertEqual(report["recommended_capacity"], 3)
+
+    def test_ramp_only_cannot_claim_steady_capacity(self) -> None:
+        definition = LoadScenarioDefinition.model_validate({
+            "name": "ramp-review", "executor": "unreal_headless",
+            "target": {"server_address": "127.0.0.1:7777"},
+            "phases": [
+                {"name": "ramp", "target_users": 16, "duration_seconds": 60},
+                {"name": "hold", "target_users": 16, "duration_seconds": 60},
+            ],
+        })
+
+        def result(name: str, users: list[int], start_users: int) -> dict:
+            windows = [
+                {
+                    "window_seconds": 1, "target_users": count, "active_users": count,
+                    "success_count": count, "failure_count": 0,
+                    "node_metrics": {
+                        "action_outcomes_source": "server",
+                        "action_attempt_count": count, "action_success_count": count,
+                    },
+                    "server_metrics": {"cpu_percent": 50},
+                }
+                for count in users
+            ]
+            metrics = aggregate_metric_windows(windows)
+            return {
+                "name": name, "start_users": start_users, "target_users": 16,
+                "metrics": metrics, "evaluation": evaluate_phase(metrics, definition),
+            }
+
+        ramp = result("ramp", [round(16 * (index + 1) / 60) for index in range(60)], 0)
+        self.assertEqual(sum(round(16 * (index + 1) / 60) == 16 for index in range(60)), 2)
+        self.assertTrue(ramp["evaluation"]["passed"])
+        ramp_report = build_capacity_report(definition, [ramp], execution_source="real")
+        self.assertFalse(ramp_report["official"])
+        self.assertIsNone(ramp_report["safe_capacity"])
+        self.assertFalse(ramp_report["points"][0]["capacity_eligible"])
+
+        hold = result("hold", [16] * 60, 16)
+        hold_report = build_capacity_report(definition, [ramp, hold], execution_source="real")
+        self.assertTrue(hold_report["official"])
+        self.assertEqual(hold_report["safe_capacity"], 16)
+        self.assertTrue(hold_report["points"][1]["capacity_eligible"])
+
+    def test_server_metrics_need_every_window_for_high_confidence(self) -> None:
+        definition = LoadScenarioDefinition.model_validate({
+            "name": "coverage-review", "executor": "unreal_headless",
+            "target": {"server_address": "127.0.0.1:7777"},
+            "phases": [{"name": "hold", "start_users": 4, "target_users": 4, "duration_seconds": 60}],
+        })
+        windows = [
+            {
+                "window_seconds": 1, "target_users": 4, "active_users": 4,
+                "success_count": 4, "failure_count": 0,
+                "node_metrics": {
+                    "action_outcomes_source": "server",
+                    "action_attempt_count": 4, "action_success_count": 4,
+                },
+                "server_metrics": {"cpu_percent": 50} if index == 0 else {},
+            }
+            for index in range(60)
+        ]
+        metrics = aggregate_metric_windows(windows)
+        report = build_capacity_report(
+            definition,
+            [{"name": "hold", "start_users": 4, "metrics": metrics,
+              "evaluation": evaluate_phase(metrics, definition)}],
+            execution_source="real",
+        )
+        self.assertEqual(metrics["server_evidence_complete_window_count"], 1)
+        self.assertTrue(report["official"])
+        self.assertFalse(report["points"][0]["server_resource_evidence_complete"])
+        self.assertEqual(report["confidence"], "medium")
+
+    def test_client_events_and_bot_failures_do_not_claim_action_success_rate(self) -> None:
+        definition = LoadScenarioDefinition.model_validate(scenario_payload("unreal_headless"))
+        window = {
+            "window_seconds": 1, "target_users": 4, "active_users": 4,
+            "success_count": 100, "failure_count": 1,
+        }
+        metrics = aggregate_metric_windows([window])
+        self.assertIsNone(metrics["action_success_rate"])
+        self.assertEqual(metrics["bot_failure_count"], 1)
+        self.assertFalse(evaluate_phase(metrics, definition)["passed"])
+
+        window["node_metrics"] = {
+            "action_outcomes_source": "server",
+            "action_attempt_count": 10, "action_success_count": 8,
+        }
+        measured = aggregate_metric_windows([window])
+        self.assertEqual(measured["action_success_rate"], 0.8)
+        self.assertEqual(measured["action_evidence_count"], 100)
 
     def test_cancel_queued_run_cancels_execution_job(self) -> None:
         scenario = self.create_scenario()
@@ -430,6 +563,7 @@ class LoadTestingTests(unittest.TestCase):
             "behavior_availability_rate": 1.0,
             "action_evidence_count": 4,
             "action_success_rate": 1.0,
+            "action_outcomes_complete": True,
             "action_rate_per_active_user_second": 1.0,
             "node_metrics": {
                 "autonomous_behavior_bot_count": {"maximum": 4},
@@ -557,6 +691,10 @@ class LoadTestingTests(unittest.TestCase):
             bridge_ws_url="ws://127.0.0.1:18080/api/replay-bridge/ws",
         )
         rooms = manager.start_all()
+        self.assertEqual(rooms[0].readiness_evidence, "replay_bridge_world_ready")
+        self.assertIsNone(rooms[0].actual_native_bots)
+        self.assertEqual(bridge.prepared, [])
+        manager.verify_native_bots(0)
         self.assertEqual(rooms[0].readiness_evidence, "replay_bridge_test_ready")
         self.assertEqual(rooms[0].actual_native_bots, 0)
         self.assertTrue(any(arg.startswith("-ReplayBridgeDeviceId=") for arg in commands[0]))
@@ -584,8 +722,10 @@ class LoadTestingTests(unittest.TestCase):
             bridge=FakePreparedBridge(actual_bots=2),
             bridge_ws_url="ws://127.0.0.1/bridge",
         )
+        manager.start_all()
         with self.assertRaisesRegex(RuntimeError, "requested 3, actual 2"):
-            manager.start_all()
+            manager.verify_native_bots(0)
+        manager.stop_all()
         self.assertEqual(process.poll(), 0)
         self.assertTrue(manager.rooms[0].log_handle.closed)
 
@@ -741,7 +881,12 @@ class LoadTestingTests(unittest.TestCase):
         class Provider:
             def collect(self, _run_id, _phase_name, *, room_id, server_address):
                 cpu = 40 if room_id == "room-001" else 92
-                return {"cpu_percent": cpu, "connections": 4, "address_length": len(server_address)}
+                attempts = 10 if room_id == "room-001" else 20
+                return {
+                    "cpu_percent": cpu, "connections": 4,
+                    "action_attempt_count": attempts, "action_success_count": attempts - 1,
+                    "address_length": len(server_address),
+                }
 
         root = Path(self.temp.name)
         service = LoadTestingService(
@@ -761,7 +906,48 @@ class LoadTestingTests(unittest.TestCase):
         )
         self.assertEqual(metrics["cpu_percent"], 92)
         self.assertEqual(metrics["rooms_sampled"], 2)
+        self.assertEqual(metrics["action_attempt_count"], 30)
+        self.assertEqual(metrics["action_success_count"], 28)
         self.assertEqual(len(metrics["per_room"]), 2)
+
+        class PartialCountersProvider:
+            def collect(self, _run_id, _phase_name, *, room_id, server_address):
+                if room_id == "room-001":
+                    return {
+                        "cpu_percent": 40,
+                        "action_attempt_count": 10,
+                        "action_success_count": 10,
+                    }
+                return {"cpu_percent": 50}
+
+        service.server_metrics_provider = PartialCountersProvider()
+        partial = service._server_metrics(
+            "run-1", "hold", [
+                {"room_id": "room-001", "address": "127.0.0.1:7777"},
+                {"room_id": "room-002", "address": "127.0.0.1:7778"},
+            ],
+        )
+        self.assertNotIn("action_attempt_count", partial)
+        self.assertNotIn("action_success_count", partial)
+
+        class IncompleteProvider:
+            def collect(self, _run_id, _phase_name, *, room_id, server_address):
+                return {"cpu_percent": 40} if room_id == "room-001" else {"action_attempt_count": 0}
+
+        service.server_metrics_provider = IncompleteProvider()
+        incomplete = service._server_metrics(
+            "run-1", "hold", [
+                {"room_id": "room-001", "address": "127.0.0.1:7777"},
+                {"room_id": "room-002", "address": "127.0.0.1:7778"},
+            ],
+        )
+        self.assertEqual(incomplete["rooms_sampled"], 2)
+        self.assertEqual(
+            aggregate_metric_windows([{"window_seconds": 1, "server_metrics": incomplete}])[
+                "server_evidence_complete_window_count"
+            ],
+            0,
+        )
 
     def test_aggregated_diagnosis_identifies_worst_room(self) -> None:
         windows = [
@@ -788,7 +974,9 @@ class LoadTestingTests(unittest.TestCase):
         phase_results = [
             {
                 "name": "hold",
+                "start_users": 4,
                 "target_users": 4,
+                "duration_seconds": 1,
                 "metrics": {
                     "target_users": 4,
                     "max_active_users": 4,
@@ -796,6 +984,7 @@ class LoadTestingTests(unittest.TestCase):
                     "behavior_availability_rate": 1,
                     "action_evidence_count": 4,
                     "action_success_rate": 1,
+                    "action_outcomes_complete": True,
                     "server_metrics": {
                         "cpu_percent": {"minimum": 45, "maximum": 45, "average": 45},
                         "rooms_expected": {"minimum": 2, "maximum": 2, "average": 2},
@@ -914,6 +1103,13 @@ class LoadTestingTests(unittest.TestCase):
         self.assertEqual(report["points"][1]["observed_action_rate_per_second"], 4.0)
         self.assertEqual(self.service.get_run(run["id"])["status"], "completed")
 
+    def test_remote_headless_capacity_is_rejected_until_supported(self) -> None:
+        scenario = self.create_scenario("unreal_headless")
+        with self.assertRaisesRegex(ValueError, "Remote Headless Bot capacity"):
+            self.service.create_run(
+                LoadRunCreate(scenario_id=scenario["id"], dispatch_mode="remote_auto")
+            )
+
     def test_bundled_remote_agent_executes_simulated_assignment(self) -> None:
         definition = LoadScenarioDefinition.model_validate(scenario_payload("simulated"))
         snapshot = compile_scenario(definition)
@@ -1012,6 +1208,540 @@ class LoadTestingTests(unittest.TestCase):
         sequence = json.loads(bridge.sent[0][1]["options"]["sequence_json"])
         self.assertGreater(len(sequence["actions"]), 0)
         runtime.stop_all()
+
+    def test_headless_readiness_uses_bridge_event_time_without_grace_delay(self) -> None:
+        root = Path(self.temp.name)
+        executable = root / "LyraClient.exe"
+        executable.touch()
+        payload = scenario_payload("unreal_headless")
+        payload["runtime"] = {"executable": str(executable)}
+        definition = LoadScenarioDefinition.model_validate(payload)
+        runtime = LocalLoadNodeRuntime(
+            root / "readiness-artifacts", definition,
+            spawn=lambda *_args, **_kwargs: FakeProcess(),
+            bridge=FakeReplayBridge(), bridge_ws_url="ws://127.0.0.1:18080/bridge",
+        )
+        runtime.set_target(1)
+        runtime.sample(1)
+        sample = runtime.sample(1)
+        self.assertEqual(sample.started_users, 1)
+        self.assertLess(sample.latencies_ms[0], 500)
+        runtime.stop_all()
+
+    def test_window_duration_includes_slow_metrics_collection(self) -> None:
+        root = Path(self.temp.name)
+
+        def slow_metrics(*_args):
+            time.sleep(0.12)
+            return {"cpu_percent": 50}
+
+        service = LoadTestingService(
+            self.database, self.queue, root / "slow-metrics",
+            sleep=lambda _seconds: None, server_metrics_provider=slow_metrics,
+        )
+        payload = scenario_payload()
+        payload["phases"] = [{"name": "ramp", "target_users": 1, "duration_seconds": 1}]
+        payload["safety"]["sample_interval_seconds"] = 0.1
+        scenario = service.create_scenario(
+            LoadScenarioCreate(definition=LoadScenarioDefinition.model_validate(payload))
+        )
+        run = service.create_run(LoadRunCreate(scenario_id=scenario["id"]))
+        job = self.queue.claim("slow-metrics-worker", {"load_test_run"})
+        service.execute_job(job["payload"], ExecutionContext(self.queue, job["id"], "slow-metrics-worker"))
+        finished = service.get_run(run["id"])
+        self.assertGreater(finished["phases"][0]["metrics"]["sampled_seconds"], 1.1)
+
+    def test_server_action_failures_trigger_safety_abort(self) -> None:
+        root = Path(self.temp.name)
+        service = LoadTestingService(
+            self.database, self.queue, root / "action-abort",
+            runtime_factory=lambda *_args: FakeRealRuntime(),
+            sleep=lambda _seconds: None,
+            server_metrics_provider=lambda *_args: {
+                "cpu_percent": 50, "action_attempt_count": 10, "action_success_count": 0,
+            },
+        )
+        payload = scenario_payload("unreal_headless")
+        payload["phases"] = [{"name": "hold", "start_users": 2, "target_users": 2, "duration_seconds": 3}]
+        payload["safety"]["abort_consecutive_windows"] = 2
+        scenario = service.create_scenario(
+            LoadScenarioCreate(definition=LoadScenarioDefinition.model_validate(payload))
+        )
+        run = service.create_run(LoadRunCreate(scenario_id=scenario["id"]))
+        job = self.queue.claim("action-abort-worker", {"load_test_run"})
+        with self.assertRaisesRegex(RuntimeError, "Safety abort"):
+            service.execute_job(
+                job["payload"], ExecutionContext(self.queue, job["id"], "action-abort-worker")
+            )
+        self.assertEqual(service.get_run(run["id"])["status"], "failed")
+        failed = service.get_run(run["id"])
+        self.assertTrue(failed["summary"]["aborted"])
+        self.assertEqual(failed["summary"]["failure_stage"], "execution")
+        self.assertEqual(failed["phases"][0]["metrics"]["window_count"], 2)
+        self.assertTrue((Path(failed["artifact_dir"]) / "capacity-report.json").is_file())
+
+    def probe_runtime(self, bridge, *, combat=True):
+        root = Path(self.temp.name)
+        executable = root / "probe-client.exe"
+        executable.touch()
+        payload = scenario_payload("unreal_headless")
+        payload["runtime"] = {"executable": str(executable)}
+        payload["actors"][0]["behavior"] += [{"action": "random_move", "duration_seconds": 1}]
+        if combat:
+            payload["actors"][0]["behavior"] += [{"action": "fire_burst"}]
+        clock = [100.0]
+        processes = []
+
+        def spawn(*_args, **_kwargs):
+            process = FakeProcess()
+            processes.append(process)
+            return process
+
+        runtime = LocalLoadNodeRuntime(
+            root / "probe-artifacts", LoadScenarioDefinition.model_validate(payload),
+            spawn=spawn, bridge=bridge, bridge_ws_url="ws://platform/bridge",
+            clock=lambda: clock[0], resource_sampler=FakeResourceSampler(),
+        )
+        return runtime, processes, clock
+
+    def test_preflight_validates_movement_and_ammo_then_discards_probe(self) -> None:
+        class Bridge(FakeReplayBridge):
+            def query_state(self, *args, **kwargs):
+                state = super().query_state(*args, **kwargs)
+                if self.sent:
+                    state["player"]["position"]["x"] = 10
+                    state["player"]["ammo"] = 29
+                return state
+
+        runtime, processes, clock = self.probe_runtime(Bridge())
+        result = runtime.preflight(lambda: None, lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+        self.assertEqual(result["probes"][0]["status"], "passed")
+        self.assertEqual([check["name"] for check in result["probes"][0]["checks"]], [
+            "bridge_connection", "server_join", "weapon_ready", "behavior_start", "movement", "fire", "probe_cleanup",
+        ])
+        self.assertEqual(processes[0].poll(), 0)
+        sample = runtime.sample(0)
+        self.assertEqual(sample.success_count, 0)
+        self.assertEqual(sample.failure_count, 0)
+        self.assertEqual(sample.started_users, 0)
+        self.assertEqual(runtime.bots, [])
+
+    def test_preflight_rejects_fire_inputs_without_actual_ammo_change(self) -> None:
+        class Bridge(FakeReplayBridge):
+            def query_state(self, *args, **kwargs):
+                state = super().query_state(*args, **kwargs)
+                if self.sent:
+                    state["player"]["position"]["x"] = 10
+                return state
+
+        runtime, processes, clock = self.probe_runtime(Bridge())
+        with self.assertRaises(LoadPreflightError) as caught:
+            runtime.preflight(lambda: None, lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+        self.assertEqual(caught.exception.evidence["probes"][0]["checks"][-1]["name"], "fire")
+        self.assertEqual(len(processes), 1)
+        self.assertEqual(processes[0].poll(), 0)
+
+    def test_preflight_movement_scenario_does_not_require_a_weapon(self) -> None:
+        class Bridge(FakeReplayBridge):
+            def query_state(self, *args, **kwargs):
+                state = super().query_state(*args, **kwargs)
+                state["player"]["weapon_equipped"] = False
+                if self.sent:
+                    state["player"]["position"]["y"] = 10
+                return state
+
+        runtime, _, clock = self.probe_runtime(Bridge(), combat=False)
+        result = runtime.preflight(lambda: None, lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+        self.assertEqual(next(check for check in result["probes"][0]["checks"] if check["name"] == "fire")["status"], "skipped")
+
+    def test_bridge_connected_frontend_is_not_a_joined_or_active_bot(self) -> None:
+        class Bridge(FakeReplayBridge):
+            def query_state(self, *args, **kwargs):
+                state = super().query_state(*args, **kwargs)
+                state["world"]["map_name"] = "L_LyraFrontEnd"
+                return state
+
+        bridge = Bridge()
+        runtime, processes, clock = self.probe_runtime(bridge)
+        runtime.set_target(1)
+        sample = runtime.sample(1)
+        self.assertEqual(sample.node_metrics["bridge_connected_bot_count"], 1)
+        self.assertEqual(sample.node_metrics["server_joined_bot_count"], 0)
+        self.assertEqual(sample.node_metrics["connected_bot_count"], 0)
+        self.assertEqual(sample.active_users, 0)
+        self.assertEqual(bridge.sent, [])
+        clock[0] += 31
+        self.assertEqual(runtime.sample(1).failure_count, 1)
+        self.assertEqual(processes[0].poll(), 0)
+        self.assertEqual(runtime.sample(1).failure_count, 0)
+
+    def test_queued_replay_has_bounded_behavior_start_timeout(self) -> None:
+        class Bridge(FakeReplayBridge):
+            def events_since(self, *_args):
+                return [{"event": "replay_queued"}]
+
+        runtime, processes, clock = self.probe_runtime(Bridge())
+        runtime.set_target(1)
+        runtime.sample(1)
+        clock[0] += 31
+        self.assertEqual(runtime.sample(1).failure_count, 1)
+        self.assertIn("did not start behavior", runtime.bots[0].bridge_failure)
+        self.assertEqual(processes[0].poll(), 0)
+
+    def test_normal_drain_does_not_count_terminated_process_as_failure(self) -> None:
+        runtime, _, _ = self.probe_runtime(FakeReplayBridge())
+        runtime.set_target(1)
+        runtime.sample(1)
+        runtime.sample(1)
+        runtime.set_target(0)
+        sample = runtime.sample(0)
+        self.assertEqual(sample.failure_count, 0)
+        self.assertEqual(sample.stopped_users, 1)
+
+    def test_replay_recovers_after_pawn_replacement_without_restarting_client(self) -> None:
+        class RespawnBridge(FakeReplayBridge):
+            fail_next = False
+
+            def events_since(self, device_id, received_at):
+                if self.fail_next:
+                    self.fail_next = False
+                    return [{"event": "replay_failed", "detail": "player targets became unavailable"}]
+                return super().events_since(device_id, received_at)
+
+        bridge = RespawnBridge()
+        runtime, processes, clock = self.probe_runtime(bridge)
+        runtime.set_target(1)
+        runtime.sample(1)
+        first = runtime.sample(1)
+        clock[0] += 100  # recovery is timed from respawn, not original startup
+        bridge.fail_next = True
+        waiting = runtime.sample(1)
+        self.assertEqual(waiting.failure_count, 0)
+        self.assertEqual(waiting.active_users, 0)
+        self.assertEqual(waiting.node_metrics["waiting_respawn_bot_count"], 1)
+        runtime.set_target(1)
+        runtime.sample(1)
+        restored = runtime.sample(1)
+        self.assertEqual(len(processes), 1)
+        self.assertEqual(restored.active_users, 1)
+        self.assertEqual(restored.failure_count, 0)
+        self.assertGreater(restored.node_metrics["behavior_step_count"], first.node_metrics["behavior_step_count"])
+        runtime.stop_all()
+
+    def test_missing_respawn_has_a_bounded_timeout(self) -> None:
+        class MissingPawnBridge(FakeReplayBridge):
+            missing = False
+
+            def events_since(self, *_args):
+                self.missing = True
+                return [{"event": "replay_failed", "detail": "player targets became unavailable"}]
+
+            def query_state(self, *args, **kwargs):
+                state = super().query_state(*args, **kwargs)
+                if self.missing:
+                    state["player"]["ready"] = False
+                return state
+
+        runtime, processes, clock = self.probe_runtime(MissingPawnBridge())
+        runtime.set_target(1)
+        runtime.sample(1)
+        runtime.sample(1)
+        clock[0] += 31
+        self.assertEqual(runtime.sample(1).failure_count, 1)
+        self.assertEqual(processes[0].poll(), 0)
+
+    def test_preflight_missing_metrics_stops_before_starting_any_bot(self) -> None:
+        runtime = FakeRealRuntime()
+        service = LoadTestingService(
+            self.database, self.queue, Path(self.temp.name) / "missing-metrics",
+            runtime_factory=lambda *_args: runtime, sleep=lambda _seconds: None,
+        )
+        scenario = service.create_scenario(LoadScenarioCreate(
+            definition=LoadScenarioDefinition.model_validate(scenario_payload("unreal_headless")),
+        ))
+        run = service.create_run(LoadRunCreate(scenario_id=scenario["id"]))
+        job = self.queue.claim("preflight-worker", {"load_test_run"})
+        with self.assertRaisesRegex(LoadPreflightError, "LYRA_LOAD_SERVER_METRICS_URL"):
+            service.execute_job(job["payload"], ExecutionContext(self.queue, job["id"], "preflight-worker"))
+        failed = service.get_run(run["id"])
+        self.assertEqual(runtime.target, 0)
+        self.assertTrue(runtime.stopped)
+        self.assertEqual(service.metric_windows(run["id"]), [])
+        self.assertTrue(all(phase["status"] == "canceled" for phase in failed["phases"]))
+        self.assertFalse(failed["summary"]["official"])
+        self.assertEqual(failed["summary"]["failure_stage"], "preflight")
+        self.assertEqual(failed["summary"]["preflight"]["checks"][0]["status"], "failed")
+        self.assertTrue((Path(failed["artifact_dir"]) / "preflight-report.json").is_file())
+
+    def test_connectivity_run_requires_real_local_execution(self) -> None:
+        scenario = self.create_scenario("simulated")
+        with self.assertRaisesRegex(ValueError, "requires local unreal_headless"):
+            self.service.create_run(LoadRunCreate(scenario_id=scenario["id"], purpose="connectivity", execute=False))
+
+    def test_connectivity_can_verify_a_single_probe_without_metrics_or_ramp(self) -> None:
+        class ProbeOnlyRuntime(FakeRealRuntime):
+            def set_target(self, target):
+                raise AssertionError("A connectivity check must never ramp clients")
+
+            def sample(self, target):
+                raise AssertionError("Probe evidence must not enter capacity windows")
+
+        runtime = ProbeOnlyRuntime()
+        service = LoadTestingService(
+            self.database, self.queue, Path(self.temp.name) / "connectivity-only",
+            runtime_factory=lambda *_args: runtime, sleep=lambda _seconds: None,
+        )
+        scenario = service.create_scenario(LoadScenarioCreate(
+            definition=LoadScenarioDefinition.model_validate(scenario_payload("unreal_headless")),
+        ))
+        run = service.create_run(LoadRunCreate(scenario_id=scenario["id"], purpose="connectivity"))
+        job = self.queue.claim("probe-only-worker", {"load_test_run"})
+        report = service.execute_job(job["payload"], ExecutionContext(self.queue, job["id"], "probe-only-worker"))
+        self.assertTrue(report["connection_verified"])
+        self.assertTrue(report["passed"])
+        self.assertFalse(report["official"])
+        self.assertIsNone(report["safe_capacity"])
+        self.assertEqual(report["purpose"], "connectivity")
+        self.assertEqual(report["preflight"]["checks"][0]["status"], "warning")
+        self.assertEqual(service.metric_windows(run["id"]), [])
+        self.assertEqual(service.get_run(run["id"])["phases"], [])
+        self.assertTrue(runtime.stopped)
+
+    def test_real_behavior_run_executes_phases_without_claiming_official_capacity(self) -> None:
+        runtime = FakeRealRuntime()
+        service = LoadTestingService(
+            self.database, self.queue, Path(self.temp.name) / "behavior-run",
+            runtime_factory=lambda *_args: runtime, sleep=lambda _seconds: None,
+        )
+        scenario = service.create_scenario(LoadScenarioCreate(
+            definition=LoadScenarioDefinition.model_validate(scenario_payload("unreal_headless")),
+        ))
+        run = service.create_run(LoadRunCreate(scenario_id=scenario["id"], purpose="behavior_validation"))
+        job = self.queue.claim("behavior-worker", {"load_test_run"})
+        report = service.execute_job(job["payload"], ExecutionContext(self.queue, job["id"], "behavior-worker"))
+        self.assertTrue(report["behavior_verified"])
+        self.assertTrue(report["passed"])
+        self.assertFalse(report["official"])
+        self.assertIsNone(report["safe_capacity"])
+        self.assertIsNone(report["recommended_capacity"])
+        self.assertIsNone(report["limit_capacity"])
+        self.assertEqual(report["purpose"], "behavior_validation")
+        self.assertEqual(len(service.metric_windows(run["id"])), 3)
+
+    def test_missing_action_counters_only_block_capacity_not_behavior_validation(self) -> None:
+        definition = LoadScenarioDefinition.model_validate(scenario_payload("unreal_headless"))
+        metrics = {
+            "target_users": 4, "target_achievement_rate": 1, "behavior_availability_rate": 1,
+            "action_evidence_count": 100, "action_rate_per_active_user_second": 1,
+            "action_success_rate": None, "action_outcomes_complete": False,
+        }
+        self.assertFalse(evaluate_phase(metrics, definition)["passed"])
+        self.assertTrue(evaluate_phase(metrics, definition, require_server_action_outcomes=False)["passed"])
+        metrics["action_evidence_count"] = 0
+        self.assertFalse(evaluate_phase(metrics, definition, require_server_action_outcomes=False)["passed"])
+
+    def test_connectivity_probe_failure_is_not_a_successful_connection(self) -> None:
+        class ProbeFailure(FakeRealRuntime):
+            def preflight(self, *_args):
+                raise LoadPreflightError("cannot join server", {"probes": [{"status": "failed", "checks": []}]})
+
+        service = LoadTestingService(
+            self.database, self.queue, Path(self.temp.name) / "bad-connectivity",
+            runtime_factory=lambda *_args: ProbeFailure(), sleep=lambda _seconds: None,
+        )
+        scenario = service.create_scenario(LoadScenarioCreate(
+            definition=LoadScenarioDefinition.model_validate(scenario_payload("unreal_headless")),
+        ))
+        run = service.create_run(LoadRunCreate(scenario_id=scenario["id"], purpose="connectivity"))
+        job = self.queue.claim("probe-failure-worker", {"load_test_run"})
+        with self.assertRaisesRegex(LoadPreflightError, "cannot join"):
+            service.execute_job(job["payload"], ExecutionContext(self.queue, job["id"], "probe-failure-worker"))
+        result = service.get_run(run["id"])
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(result["summary"]["passed"])
+        self.assertFalse(result["summary"].get("connection_verified", False))
+        self.assertFalse(result["summary"]["official"])
+        self.assertEqual(result["summary"]["purpose"], "connectivity")
+
+    def test_environment_reports_missing_metrics_before_any_job_is_created(self) -> None:
+        executable = Path(self.temp.name) / "environment.exe"
+        executable.touch()
+        service = LoadTestingService(
+            self.database, self.queue, Path(self.temp.name) / "environment-check",
+            default_client_executable=executable, default_server_executable=executable,
+            replay_bridge_hub=FakeReplayBridge(), bridge_ws_url="ws://platform/bridge",
+        )
+        payload = scenario_payload("unreal_headless")
+        payload["topology"] = {"launch_local_servers": True, "room_count": 1}
+        app = FastAPI()
+        app.include_router(create_load_testing_router(service))
+        with patch("app.services.load_testing.service.local_udp_port_state", return_value="free"):
+            response = TestClient(app).post("/api/load-testing/environment", json=payload)
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        self.assertTrue(result["connectivity_ready"])
+        self.assertFalse(result["capacity_ready"])
+        self.assertEqual(next(check for check in result["checks"] if check["key"] == "metrics")["state"], "missing")
+        self.assertEqual(service.list_runs(), [])
+
+    def test_environment_marks_an_occupied_udp_port_as_hint_not_verified_join(self) -> None:
+        executable = Path(self.temp.name) / "environment-client.exe"
+        executable.touch()
+        service = LoadTestingService(
+            self.database, self.queue, Path(self.temp.name) / "occupied-environment",
+            default_client_executable=executable, replay_bridge_hub=FakeReplayBridge(),
+            bridge_ws_url="ws://platform/bridge",
+        )
+        definition = LoadScenarioDefinition.model_validate(scenario_payload("unreal_headless"))
+        with patch("app.services.load_testing.service.local_udp_port_state", return_value="occupied"):
+            result = service.environment_status(definition)
+        server = next(check for check in result["checks"] if check["key"] == "server")
+        self.assertEqual(server["state"], "warning")
+        self.assertIn("仍需验证", server["message"])
+
+    def test_udp_occupancy_probe_does_not_hold_a_game_port(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+            self.assertEqual(local_udp_port_state(f"127.0.0.1:{port}"), "occupied")
+        self.assertEqual(local_udp_port_state(f"127.0.0.1:{port}"), "free")
+        self.assertEqual(local_udp_port_state("game.example.invalid:7777"), "remote")
+
+    def test_udp_occupancy_detects_a_wildcard_game_server_socket(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
+            listener.bind(("0.0.0.0", 0))
+            port = listener.getsockname()[1]
+            self.assertEqual(local_udp_port_state(f"127.0.0.1:{port}"), "occupied")
+
+    def test_server_metric_readiness_rejects_invalid_or_unrelated_values(self) -> None:
+        self.assertTrue(valid_server_metrics({"cpu_percent": 0, "action_attempt_count": 0, "action_success_count": 0}))
+        for metrics in (
+            {"connections": 1, "action_attempt_count": 0, "action_success_count": 0},
+            {"cpu_percent": True, "action_attempt_count": 0, "action_success_count": 0},
+            {"cpu_percent": float("nan"), "action_attempt_count": 0, "action_success_count": 0},
+            {"cpu_percent": 10, "action_attempt_count": 1, "action_success_count": 2},
+            {"cpu_percent": 10},
+            {"cpu_percent": 10, "action_attempt_count": 0.5, "action_success_count": 0},
+        ):
+            self.assertFalse(valid_server_metrics(metrics))
+
+    def test_preflight_rejects_unsupported_autonomous_driver_before_ramp(self) -> None:
+        class Bridge(FakeReplayBridge):
+            def query_state(self, *args, **kwargs):
+                state = super().query_state(*args, **kwargs)
+                if self.sent:
+                    state["player"]["position"]["x"] = 10
+                    state["player"]["ammo"] = 29
+                return state
+
+            def events_since(self, device_id, received_at):
+                if self.sent[-1][1]["action"] == "start_load_bot":
+                    return []
+                return super().events_since(device_id, received_at)
+
+        runtime, processes, clock = self.probe_runtime(Bridge())
+        payload = runtime.definition.model_dump()
+        payload["actors"][0]["behavior"].append({"action": "autonomous_combat"})
+        runtime.definition = LoadScenarioDefinition.model_validate(payload)
+        with self.assertRaises(LoadPreflightError) as caught:
+            runtime.preflight(lambda: None, lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+        self.assertEqual(caught.exception.evidence["probes"][0]["checks"][-1]["name"], "autonomous_behavior_start")
+        self.assertEqual(len(processes), 1)
+        self.assertEqual(processes[0].poll(), 0)
+
+    def test_preflight_does_not_start_ramp_with_a_probe_still_in_server(self) -> None:
+        class Bridge(FakeReplayBridge):
+            def query_state(self, *args, **kwargs):
+                state = super().query_state(*args, **kwargs)
+                # This client ignores the travel command and stays in-game.
+                state["world"]["map_name"] = "Test"
+                if self.sent:
+                    state["player"]["position"]["x"] = 10
+                    state["player"]["ammo"] = 29
+                return state
+
+        runtime, processes, clock = self.probe_runtime(Bridge())
+        with self.assertRaises(LoadPreflightError) as caught:
+            runtime.preflight(lambda: None, lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+        self.assertEqual(caught.exception.evidence["probes"][0]["checks"][-1]["name"], "probe_cleanup")
+        self.assertEqual(processes[0].poll(), 0)
+
+    def test_probe_cancellation_always_reclaims_its_client(self) -> None:
+        runtime, processes, clock = self.probe_runtime(FakeReplayBridge())
+        checks = [0]
+
+        def cancel_check():
+            checks[0] += 1
+            if checks[0] == 3:
+                raise ExecutionCancelled("operator canceled")
+
+        with self.assertRaises(ExecutionCancelled):
+            runtime.preflight(cancel_check, lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+        self.assertEqual(len(processes), 1)
+        self.assertEqual(processes[0].poll(), 0)
+        self.assertEqual(runtime.sample(0).failure_count, 0)
+
+    def test_room_preflight_keeps_prior_evidence_and_stops_on_first_failure(self) -> None:
+        calls = []
+
+        class Child(FakeRoomRuntime):
+            def __init__(self, index):
+                super().__init__()
+                self.index = index
+
+            def preflight(self, cancel_check, sleep):
+                cancel_check()
+                calls.append(self.index)
+                result = {"probes": [{"status": "passed" if self.index == 0 else "failed", "checks": []}]}
+                if self.index == 1:
+                    raise LoadPreflightError("room unavailable", result)
+                return result
+
+        payload = scenario_payload("unreal_headless")
+        payload["topology"] = {"room_count": 3, "launch_local_servers": True}
+        runtime = MultiRoomLoadNodeRuntime(
+            Path(self.temp.name) / "multi-preflight", LoadScenarioDefinition.model_validate(payload),
+            ["127.0.0.1:7777", "127.0.0.1:7778", "127.0.0.1:7779"],
+            child_factory=lambda _dir, _definition, offset: Child(offset // 16),
+        )
+        with self.assertRaises(LoadPreflightError) as caught:
+            runtime.preflight(lambda: None, lambda _seconds: None)
+        self.assertEqual(calls, [0, 1])
+        self.assertEqual([probe["room_id"] for probe in caught.exception.evidence["probes"]], ["room-001", "room-002"])
+
+    def test_cancel_during_preflight_persists_terminal_report(self) -> None:
+        service = LoadTestingService(
+            self.database, self.queue, Path(self.temp.name) / "cancel-preflight",
+            runtime_factory=lambda *_args: FakeRealRuntime(),
+            server_metrics_provider=preflight_server_metrics, sleep=lambda _seconds: None,
+        )
+        scenario = service.create_scenario(LoadScenarioCreate(
+            definition=LoadScenarioDefinition.model_validate(scenario_payload("unreal_headless")),
+        ))
+        run = service.create_run(LoadRunCreate(scenario_id=scenario["id"]))
+        job = self.queue.claim("cancel-worker", {"load_test_run"})
+        self.queue.request_cancel(job["id"])
+        with self.assertRaises(ExecutionCancelled):
+            service.execute_job(job["payload"], ExecutionContext(self.queue, job["id"], "cancel-worker"))
+        canceled = service.get_run(run["id"])
+        self.assertEqual(canceled["status"], "canceled")
+        self.assertEqual(canceled["summary"]["preflight"]["status"], "canceled")
+        self.assertFalse(canceled["summary"]["passed"])
+
+    def test_probe_and_replacement_ids_cannot_collide_between_rooms_or_runs(self) -> None:
+        payload = scenario_payload()
+        payload["topology"] = {"room_count": 2, "launch_local_servers": True}
+        definition = LoadScenarioDefinition.model_validate(payload)
+        root = Path(self.temp.name)
+        runtimes = [MultiRoomLoadNodeRuntime(
+            root / run_id, definition, ["127.0.0.1:7777", "127.0.0.1:7778"],
+        ) for run_id in ("run-a", "run-b")]
+        ids = [
+            child._start_bot().bridge_device_id
+            for runtime in runtimes for child in runtime.children
+            for _ in range(20)  # exceed the original per-room offset range
+        ]
+        self.assertEqual(len(ids), len(set(ids)))
 
     def test_behavior_repeat_is_preserved_in_replay_sequence(self) -> None:
         root = Path(self.temp.name)
@@ -1139,6 +1869,7 @@ class LoadTestingTests(unittest.TestCase):
             self.queue,
             root / "load-runs-failing",
             runtime_factory=lambda *_args: FakeFailingRuntime(),
+            server_metrics_provider=preflight_server_metrics,
             sleep=lambda _seconds: None,
         )
         definition = LoadScenarioDefinition.model_validate(scenario_payload("unreal_headless"))
@@ -1160,9 +1891,10 @@ class LoadTestingTests(unittest.TestCase):
             self.queue,
             root / "load-runs-slow",
             runtime_factory=lambda *_args: FakeSlowRuntime(),
+            server_metrics_provider=preflight_server_metrics,
             sleep=lambda _seconds: None,
         )
-        definition = LoadScenarioDefinition.model_validate(scenario_payload("unreal_headless"))
+        definition = LoadScenarioDefinition.model_validate(capacity_scenario_payload())
         scenario = service.create_scenario(LoadScenarioCreate(definition=definition))
         run = service.create_run(LoadRunCreate(scenario_id=scenario["id"]))
         job = self.queue.claim("slow-worker", {"load_test_run"})
@@ -1181,9 +1913,9 @@ class LoadTestingTests(unittest.TestCase):
             root / "load-runs-limit",
             runtime_factory=lambda *_args: FakeCapacityLimitRuntime(),
             sleep=lambda _seconds: None,
-            server_metrics_provider=lambda *_args: {"cpu_percent": 50, "tick_ms": 10},
+            server_metrics_provider=lambda _run, phase: {"cpu_percent": 50, "tick_ms": 10, **({"action_attempt_count": 0, "action_success_count": 0} if phase == "__preflight__" else {})},
         )
-        definition = LoadScenarioDefinition.model_validate(scenario_payload("unreal_headless"))
+        definition = LoadScenarioDefinition.model_validate(capacity_scenario_payload())
         scenario = service.create_scenario(LoadScenarioCreate(definition=definition))
         service.create_run(LoadRunCreate(scenario_id=scenario["id"]))
         job = self.queue.claim("limit-worker", {"load_test_run"})

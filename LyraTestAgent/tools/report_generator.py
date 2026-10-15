@@ -103,7 +103,7 @@ def _summary_lines(payload: dict[str, object]) -> list[str]:
         lines.append(f"- 目标模块编译：{_status_text(target_build)}")
     build_scope = execution.get("build_scope")
     if isinstance(build_scope, dict) and build_scope.get("scope"):
-        lines.append(f"- 构建失败归因：{build_scope.get('scope')}")
+        lines.append(f"- 构建范围与结果：{build_scope.get('scope')}")
     if isinstance(test, dict):
         lines.append(f"- 测试：{_status_text(test)}")
         runner = test.get("required_runner")

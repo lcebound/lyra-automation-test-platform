@@ -128,6 +128,17 @@ if ($SkipLocalContainer) {
     return
 }
 
+# Compose validates every service, including RabbitMQ, when starting only MySQL.
+# Upgrade existing local configurations without changing their database credentials.
+if (-not $env:CI_WEBHOOK_SECRET -or $env:CI_WEBHOOK_SECRET -like 'replace-with-*') {
+    Set-DotEnvValue $envPath 'CI_WEBHOOK_SECRET' (New-HexSecret)
+    Write-Host "Added a generated local CI webhook secret to $envPath"
+}
+if (-not $env:RABBITMQ_PASSWORD) {
+    Set-DotEnvValue $envPath 'RABBITMQ_PASSWORD' (New-HexSecret)
+    Write-Host "Added a generated local RabbitMQ password to $envPath"
+}
+
 $dockerReady = Test-DockerEngineReady
 if (-not $dockerReady) {
     $dockerDesktop = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
@@ -146,13 +157,25 @@ if (-not $dockerReady) {
     }
 }
 
+$composeFile = Join-Path $Root 'docker-compose.yml'
+& docker compose --project-directory $Root -f $composeFile config --quiet
+if ($LASTEXITCODE -ne 0) {
+    throw "Docker Compose configuration is invalid. Check the preceding error and $envPath."
+}
+$mysqlContainerId = & docker compose --project-directory $Root -f $composeFile ps --all --quiet mysql
+if ($LASTEXITCODE -ne 0) {
+    throw 'Failed to find the MySQL Compose container.'
+}
+
 $configuredPort = 3306
 if ($env:MYSQL_PORT) {
     $configuredPort = [int]$env:MYSQL_PORT
 }
 $containerRunning = $false
 try {
-    $containerRunning = (& docker inspect --format '{{.State.Running}}' android-unreal-test-mysql 2>$null) -eq 'true'
+    if ($mysqlContainerId) {
+        $containerRunning = (& docker inspect --format '{{.State.Running}}' $mysqlContainerId 2>$null) -eq 'true'
+    }
 } catch {
     $containerRunning = $false
 }
@@ -185,9 +208,13 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw 'Failed to start the MySQL container.'
     }
+    $mysqlContainerId = & docker compose ps --all --quiet mysql
+    if ($LASTEXITCODE -ne 0 -or -not $mysqlContainerId) {
+        throw 'MySQL startup returned no Compose container.'
+    }
     $deadline = (Get-Date).AddSeconds($ReadyTimeoutSeconds)
     do {
-        $health = (& docker inspect --format '{{.State.Health.Status}}' android-unreal-test-mysql 2>$null).Trim()
+        $health = (& docker inspect --format '{{.State.Health.Status}}' $mysqlContainerId 2>$null).Trim()
         if ($health -eq 'healthy') {
             if (Test-LocalPortReachable $configuredPort) {
                 Write-Host "MySQL readiness gate: healthy and reachable at 127.0.0.1:$configuredPort"

@@ -39,9 +39,13 @@ class PlanVerification:
 def verify_execution_plan(
     requirements: list[dict[str, Any]],
     graph: dict[str, Any],
+    evidence: list[dict[str, Any]] | None = None,
 ) -> PlanVerification:
     """Validate plan structure without asking a model to judge its own output."""
     nodes = [dict(item) for item in graph.get("nodes", []) or [] if isinstance(item, dict)]
+    evidence_by_id = {
+        str(item.get("evidence_id") or ""): item for item in evidence or [] if isinstance(item, dict)
+    }
     edges = [dict(item) for item in graph.get("edges", []) or [] if isinstance(item, dict)]
     issues: list[PlanIssue] = []
     by_id: dict[str, dict[str, Any]] = {}
@@ -80,7 +84,7 @@ def verify_execution_plan(
         requirement_issues: list[PlanIssue] = []
         if phase == "arrange":
             setup = [node for node in requirement_nodes if node.get("operator") == "setup"]
-            valid = any(_resolved(node) and _valid_setup(node) for node in setup)
+            valid = any(_resolved(node) and _valid_setup(node, evidence_by_id) for node in setup)
             if not valid:
                 requirement_issues.append(PlanIssue(
                     "setup_missing",
@@ -89,7 +93,7 @@ def verify_execution_plan(
                 ))
         elif phase == "act":
             commands = [node for node in requirement_nodes if node.get("operator") == "command"]
-            valid = bool(commands) and all(_resolved(node) and _has_api(node) for node in commands)
+            valid = bool(commands) and all(_resolved(node) and _has_api(node, evidence_by_id) for node in commands)
             if not valid:
                 requirement_issues.append(PlanIssue(
                     "command_missing",
@@ -99,7 +103,7 @@ def verify_execution_plan(
         elif phase == "assert":
             observers = [node for node in requirement_nodes if node.get("operator") == "observer"]
             oracles = [node for node in requirement_nodes if node.get("operator") == "oracle"]
-            valid_observer = bool(observers) and all(_resolved(node) and _has_api(node) for node in observers)
+            valid_observer = bool(observers) and all(_resolved(node) and _has_api(node, evidence_by_id) for node in observers)
             valid_oracle = bool(oracles) and all(_resolved(node) and bool(node.get("oracle")) for node in oracles)
             data_link = any(
                 (str(observer.get("node_id")), str(oracle.get("node_id")), "data") in relations
@@ -144,14 +148,24 @@ def _resolved(node: dict[str, Any]) -> bool:
     return str(node.get("status") or "") == "resolved"
 
 
-def _has_api(node: dict[str, Any]) -> bool:
-    return bool(str(node.get("symbol") or "").strip() and str(node.get("function") or "").strip())
+def _has_api(node: dict[str, Any], evidence_by_id: dict[str, dict[str, Any]]) -> bool:
+    symbol = str(node.get("symbol") or "").strip()
+    function = str(node.get("function") or "").strip()
+    if not symbol or not function:
+        return False
+    return any(
+        (item := evidence_by_id.get(str(evidence_id)))
+        and item.get("symbol") == symbol and item.get("function") == function
+        and item.get("role") == node.get("role")
+        and item.get("level") in {"source_verified", "reference_verified", "mutation_verified", "regression_verified"}
+        for evidence_id in node.get("evidence_ids", []) or []
+    )
 
 
-def _valid_setup(node: dict[str, Any]) -> bool:
+def _valid_setup(node: dict[str, Any], evidence_by_id: dict[str, dict[str, Any]]) -> bool:
     if str(node.get("binding_kind") or "api") == "no_op":
         return bool(str(node.get("no_op_reason") or "").strip()) and not str(node.get("function") or "").strip()
-    return _has_api(node)
+    return _has_api(node, evidence_by_id)
 
 
 def _has_cycle(nodes: dict[str, dict[str, Any]], edges: list[dict[str, Any]]) -> bool:

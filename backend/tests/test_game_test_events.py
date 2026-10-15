@@ -134,6 +134,44 @@ class GameTestEventTests(unittest.TestCase):
         second = self.store.process_next_trigger("worker-test")
         self.assertEqual(second["suppressed_reason"], "agent_child_run")
 
+    def test_reconciler_recovers_catalog_results_after_activation_only_once(self) -> None:
+        self._insert_native("native-old", "device-real")
+        self._insert_native("native-new", "device-real")
+        with self.database.connect() as conn:
+            conn.execute("UPDATE test_case_runs SET finished_at = '2026-09-17T00:01:00Z' WHERE id = 'native-new'")
+        with patch.dict(os.environ, {"AGENT_INTEGRATION_FROM": "2026-09-17T00:00:00+00:00", "AGENT_AUTO_TRIGGER_ENABLED": "true"}):
+            self.assertEqual(self.store.reconcile_terminal_results(), 1)
+            self.assertEqual(self.store.reconcile_terminal_results(), 0)
+            decision = self.store.process_next_trigger()
+        self.assertEqual(decision["status"], "emitted")
+        with self.database.connect() as conn:
+            rows = conn.execute("SELECT native_id FROM integration_runs").fetchall()
+        self.assertEqual([row["native_id"] for row in rows], ["native-new"])
+
+    def test_subscription_can_avoid_triggering_nested_execution_wrappers(self) -> None:
+        runtime = RuntimeStore(self.database)
+        runtime.terminal_result_sink = self.store
+        runtime.save("basic_run", "nested-runtime", {
+            "id": "nested-runtime", "name": "smoke", "status": "failed", "execution_source": "real",
+            "finished_at": "2026-09-16T00:01:00Z", "summary": "assertion failed",
+        })
+        with patch.dict(os.environ, {"AGENT_AUTO_TRIGGER_NATIVE_KINDS": "test_case", "AGENT_AUTO_TRIGGER_ENABLED": "true"}):
+            decision = self.store.process_next_trigger()
+        self.assertEqual(decision["status"], "suppressed")
+        self.assertEqual(decision["suppressed_reason"], "native_kind_not_subscribed")
+
+    def test_read_enrichment_does_not_retrigger_an_unchanged_terminal_run(self) -> None:
+        self._capture_failure("native-enriched", "device-real")
+        with self.database.connect() as conn:
+            row = conn.execute("SELECT id, result FROM integration_result_snapshots LIMIT 1").fetchone()
+            import json
+            result = json.loads(str(row["result"]))
+            result["findings"] = [{"kind": "test_failure", "summary": "read-time enrichment"}]
+            conn.execute("UPDATE integration_result_snapshots SET result = ?, result_hash = ? WHERE id = ?", (json.dumps(result), "b" * 64, row["id"]))
+        self.assertEqual(self.store.reconcile_terminal_results(), 0)
+        with self.database.connect() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM agent_trigger_jobs").fetchone()[0], 1)
+
     def test_outbox_retries_same_event_and_marks_confirmed_publish(self) -> None:
         with patch.dict(os.environ, {"AGENT_AUTO_TRIGGER_ENABLED": "true"}):
             self._capture_failure("native-outbox", "device-real")

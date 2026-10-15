@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -15,6 +16,8 @@ SUPPORTED_METRICS = {
     "packet_loss_percent",
     "memory_mb",
     "connections",
+    "action_attempt_count",
+    "action_success_count",
 }
 
 
@@ -87,6 +90,10 @@ class HttpJsonServerMetricsProvider:
         metrics: dict[str, float] = {}
         for key in SUPPORTED_METRICS:
             value = values.get(key)
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+            ):
                 metrics[key] = float(value)
         return metrics

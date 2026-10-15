@@ -7,6 +7,14 @@ from LyraTestAgent.tools.testspec_generator import generate_testspec
 
 
 class IntentAnalyzerTests(unittest.TestCase):
+    def test_cannot_fire_when_prompt_is_conditional_not_forbidden(self) -> None:
+        for content in ("不能开火时显示提示", "不允许开火时弹出提示", "无法开火的时候弹药不变"):
+            with self.subTest(content=content):
+                intent = analyze_intent(content)
+                self.assertIn("weapon_fire", intent.condition_keys)
+                self.assertNotIn("weapon_fire", intent.forbidden_keys)
+                self.assertNotIn("weapon_fire", intent.keys)
+
     def test_negated_damage_is_forbidden_not_requested(self) -> None:
         intent = analyze_intent("开火但不验证伤害，只验证弹药减少")
         self.assertIn("weapon_fire", intent.keys)

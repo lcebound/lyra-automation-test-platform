@@ -240,7 +240,7 @@ class IntegrationRunFacade:
     def get(
         self, external_run_id: str, project_id: str, principal: IntegrationPrincipal
     ) -> dict[str, Any]:
-        mapping = self._get_mapping(external_run_id, project_id, principal)
+        mapping = self._get_mapping(external_run_id, project_id, principal, allow_platform_read=True)
         if str(mapping["native_kind"]).startswith("pending_"):
             return self._pending_result(mapping)
         native_run = self._native_get(mapping)
@@ -591,16 +591,18 @@ class IntegrationRunFacade:
         return max(minimum, min(value, maximum))
 
     def _get_mapping(
-        self, external_run_id: str, project_id: str, principal: IntegrationPrincipal
+        self, external_run_id: str, project_id: str, principal: IntegrationPrincipal,
+        *, allow_platform_read: bool = False,
     ) -> dict[str, Any]:
         self._require_project(principal, project_id)
         with self.database.connect() as conn:
             row = conn.execute(
                 """
                 SELECT * FROM integration_runs
-                WHERE external_run_id = ? AND service_principal = ? AND project_id = ?
+                WHERE external_run_id = ? AND project_id = ?
+                  AND (service_principal = ? OR (? = 1 AND service_principal = 'platform-system'))
                 """,
-                (external_run_id, principal.principal_id, project_id),
+                (external_run_id, project_id, principal.principal_id, int(allow_platform_read)),
             ).fetchone()
         if row is None:
             raise IntegrationError("NOT_FOUND", "Run not found", status_code=404)

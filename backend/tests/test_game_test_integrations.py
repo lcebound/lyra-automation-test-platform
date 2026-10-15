@@ -156,6 +156,21 @@ class GameTestIntegrationTests(unittest.TestCase):
             self.facade.get(accepted["run_ref"]["run_id"], "game-b", self.principal)
         self.assertEqual(raised.exception.code, "PERMISSION_DENIED")
 
+    def test_platform_origin_run_is_readable_without_granting_cancel_ownership(self) -> None:
+        accepted = self.facade.submit(self.payload(), self.principal)
+        run_id = accepted["run_ref"]["run_id"]
+        with self.database.connect() as conn:
+            conn.execute("UPDATE integration_runs SET service_principal = 'platform-system', origin = 'platform' WHERE external_run_id = ?", (run_id,))
+        self.assertEqual(self.facade.get(run_id, "game-a", self.principal)["run_ref"]["run_id"], run_id)
+        self.evidence.list(run_id, "game-a", self.principal)
+        with self.assertRaises(IntegrationError) as raised:
+            self.facade.cancel(run_id, "game-a", self.principal)
+        self.assertEqual(raised.exception.code, "NOT_FOUND")
+        with self.database.connect() as conn:
+            conn.execute("UPDATE integration_runs SET service_principal = 'another-adapter' WHERE external_run_id = ?", (run_id,))
+        with self.assertRaises(IntegrationError):
+            self.facade.get(run_id, "game-a", self.principal)
+
     def test_action_budget_and_agent_child_lineage_are_enforced_before_writes(self) -> None:
         with self.assertRaises(IntegrationError) as budget_error:
             self.facade.submit(

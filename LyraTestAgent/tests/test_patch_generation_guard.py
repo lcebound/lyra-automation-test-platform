@@ -7,6 +7,18 @@ from LyraTestAgent.tools.patch_guard import patch_guard
 
 
 class PatchGenerationGuardTests(unittest.TestCase):
+    def test_plugin_build_dependency_fix_requires_explicit_flag(self) -> None:
+        path = "Plugins/LyraTestAgent/Source/LyraTestAgent/LyraTestAgent.Build.cs"
+        patch = "\n".join([
+            f"diff --git a/{path} b/{path}",
+            f"--- a/{path}", f"+++ b/{path}",
+            "@@ -1 +1,2 @@", " old line", '+ AddDependency("AIModule");',
+        ])
+        self.assertEqual(patch_guard(patch)["status"], "fail")
+        approved = patch_guard(patch, dependency_fix=True)
+        self.assertEqual(approved["status"], "pass")
+        self.assertEqual(approved["build_cs_edits"], [path])
+
     def test_new_file_patch_contains_content_hunk(self) -> None:
         patch = _new_file_patch(
             "Plugins/GameFeatures/ShooterTests/Source/ShooterTestsRuntime/Private/Generated/Sample.cpp",

@@ -20,3 +20,30 @@ py -3.12 -m venv .venv
 
 Set `MCP_TRANSPORT=streamable-http` to serve `/mcp`; `MCP_HOST` and `MCP_PORT`
 default to `127.0.0.1` and `8010`.
+
+## Starting with the platform
+
+`./start_backend.ps1` now starts this MCP companion automatically, including when
+it reuses an already healthy backend. The default endpoint is
+`http://127.0.0.1:8010/mcp`. On first use it creates this package's separate `.venv`
+and installs `requirements.lock`. `AGENT_SERVICE_TOKEN` is passed to the companion
+as `PLATFORM_SERVICE_TOKEN` through its environment; the token is never printed
+or included in process arguments. Configure the platform service identity as
+usual before launching tests.
+
+The MCP service runs in the background and remains available for backend
+restarts. Subsequent starts validate its MCP identity and reuse it. Logs and PID
+metadata are under `data/platform-mcp/`. An occupied non-MCP port or a managed
+MCP service bound to another backend/project causes an explicit startup error;
+the launcher never terminates an existing service.
+
+Use `-McpPort 8011` for a separate companion or `-SkipMcp` for an additional
+backend instance that should not launch one. `-McpPython <path>` (or
+`LYRA_MCP_PYTHON`) selects an existing Python environment instead of creating the
+package environment. The companion always binds loopback.
+
+To start only MCP for an existing backend:
+
+```powershell
+./scripts/start_platform_mcp.ps1 -BackendUrl http://127.0.0.1:18080
+```

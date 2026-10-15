@@ -18,6 +18,13 @@ from app.services.load_testing.service import LoadTestingService
 def create_load_testing_router(service: LoadTestingService) -> APIRouter:
     router = APIRouter(prefix="/api/load-testing", tags=["load-testing"])
 
+    @router.post("/environment")
+    def environment_status(payload: LoadScenarioDefinition):
+        try:
+            return service.environment_status(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @router.post("/scenarios/validate")
     def validate_scenario(payload: LoadScenarioDefinition):
         try:
@@ -90,6 +97,11 @@ def create_load_testing_router(service: LoadTestingService) -> APIRouter:
         run = service.get_run(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail="Load test run not found")
+        if not run.get("summary") and run["status"] in {"failed", "canceled"}:
+            return {
+                "official": False, "passed": False, "error": run.get("error") or "",
+                "message": "历史执行已结束，未保存容量报告；请查看错误和已有指标。",
+            }
         return run.get("summary") or {
             "official": False,
             "message": "Capacity report is not available until execution finishes.",

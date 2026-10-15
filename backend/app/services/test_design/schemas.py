@@ -15,6 +15,7 @@ class StrictModel(BaseModel):
 
 
 class GenerationPolicy(StrictModel):
+    input_mode: Literal["auto", "quick", "full"] = "auto"
     strategy: Literal["single", "multi_agent"] = "single"
     max_concurrency: int = Field(default=3, ge=1, le=8)
     max_attempts_per_stage: int = Field(default=2, ge=1, le=4)
@@ -22,9 +23,9 @@ class GenerationPolicy(StrictModel):
     enable_specialist_generators: bool = True
     enable_second_candidate: bool = False
     token_budget: int = Field(default=200_000, ge=1_000, le=2_000_000)
+    max_duration_seconds: int = Field(default=3600, ge=30, le=86400)
     fail_fast: bool = False
     stage_models: dict[str, str] = Field(default_factory=dict)
-
 
 class TestDesignJobCreate(StrictModel):
     title: str = Field(min_length=1, max_length=512)
@@ -88,8 +89,16 @@ class DerivedOracle(StrictModel):
     ]
     expected: Any = None
     baseline: str = ""
+    condition: str = ""
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     source_lines: list[int] = Field(default_factory=list)
+
+
+class OrderedAction(StrictModel):
+    text: str = Field(min_length=1)
+    repeat: int = Field(default=1, ge=1)
+    source_line: int = Field(ge=1)
+    order: int = Field(ge=1)
 
 
 class SemanticRequirement(StrictModel):
@@ -97,6 +106,9 @@ class SemanticRequirement(StrictModel):
     actions: list[str] = Field(default_factory=list)
     guard_phrases: list[str] = Field(default_factory=list)
     derived_oracles: list[DerivedOracle] = Field(default_factory=list)
+    ordered_actions: list[OrderedAction] = Field(default_factory=list)
+    forbidden_behaviors: list[str] = Field(default_factory=list)
+    unsupported_clauses: list[str] = Field(default_factory=list)
 
 
 class TestKnowledgeEvidence(StrictModel):
@@ -228,13 +240,19 @@ class TestPrecondition(StrictModel):
     id: str
     text: str = Field(min_length=1)
     evidence_refs: list[str] = Field(default_factory=list)
+    implementation_refs: list[str] = Field(default_factory=list)
 
 
 class TestStep(StrictModel):
     step_id: str
     action: str = Field(min_length=1)
+    repeat: int = Field(default=1, ge=1)
+    source_action_order: int | None = Field(default=None, ge=1)
     expected: list[str] = Field(default_factory=list)
+    expected_oracle_refs: list[list[str]] = Field(default_factory=list,
+        description="Optional positional coverage: each expected description maps to oracle IDs at this step; empty entry remains a separate assertion")
     evidence_refs: list[str] = Field(default_factory=list)
+    implementation_refs: list[str] = Field(default_factory=list)
 
 
 class TestOracle(StrictModel):
@@ -244,6 +262,7 @@ class TestOracle(StrictModel):
     expected: Any
     checkpoint_after: str
     evidence_refs: list[str] = Field(default_factory=list)
+    implementation_refs: list[str] = Field(default_factory=list)
 
 
 class TestEnvironment(StrictModel):
@@ -282,8 +301,9 @@ class GameTestCase(StrictModel):
     environment: TestEnvironment = Field(default_factory=TestEnvironment)
     test_data: list[dict[str, Any]] = Field(default_factory=list)
     cleanup: list[str] = Field(default_factory=list)
+    forbidden_behaviors: list[str] = Field(default_factory=list)
     automation: AutomationInfo = Field(default_factory=AutomationInfo)
-    review_status: Literal["draft", "ai_reviewed", "human_approved", "rejected"] = "draft"
+    review_status: Literal["draft", "ai_reviewed", "needs_revision", "human_approved", "rejected"] = "draft"
     version: int = Field(default=1, ge=1)
 
 
@@ -331,6 +351,7 @@ class AutomationDecision(StrictModel):
     required_environment: dict[str, Any] = Field(default_factory=dict)
     reason: str = ""
     human_confirmation_required: bool = False
+    readiness: Literal["unassessed", "candidate", "blocked"] = "unassessed"
 
 
 class TestDesignCaseUpdate(StrictModel):

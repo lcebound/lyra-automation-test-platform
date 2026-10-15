@@ -9,7 +9,26 @@ from LyraTestAgent.tools.testspec import TestSpec
 
 
 class ImplementationPlanTests(unittest.TestCase):
-    def test_standard_cqtest_reference_is_executable(self) -> None:
+    def test_source_indexed_asset_is_attached_to_graph_without_resolving_api(self) -> None:
+        spec = TestSpec(
+            test_name="Lyra.Generated.FireAmmo", test_type="CQTest", target_module="ShooterTestsRuntime",
+            target_behavior="开火后弹药减少", arrange=["装备武器"], act=["开火"],
+            assert_=["弹药减少"], source_dependencies=[], execution_mode="编辑器自动化",
+            risk=[], similar_tests=[], related_sources=[],
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            plan = build_implementation_plan(spec, Path(temp), [], [], capability_asset_search={
+                "candidates": [{
+                    "asset_id": "CA-fire", "role": "command", "semantic_keys": ["weapon_fire"],
+                    "verification_level": "source_indexed", "composition_ready": False,
+                }],
+            })
+        commands = [node for node in plan.execution_graph["nodes"] if node["operator"] == "command"]
+        self.assertEqual(commands[0]["asset_ids"], ["CA-fire"])
+        self.assertEqual(commands[0]["status"], "unresolved")
+        self.assertFalse(plan.plan_verification["valid"])
+
+    def test_reference_without_command_api_remains_draft(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             source = root / "Plugins/GameFeatures/ShooterTests/Source/ShooterTestsRuntime/Private/Generated/Sample.cpp"
@@ -27,8 +46,8 @@ class ImplementationPlanTests(unittest.TestCase):
                 [{"symbol": "ULyraCharacterMovementComponent", "header": "Source/LyraGame/Character/LyraCharacterMovementComponent.h", "functions": ["IsCrouching"]}],
             )
 
-        self.assertEqual(plan.status, "executable")
-        self.assertEqual(plan.implementation_spec["coverage"], 1.0)
+        self.assertEqual(plan.status, "draft")
+        self.assertLess(plan.confidence, 1.0)
 
     def test_custom_macro_reference_stays_draft(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

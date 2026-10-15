@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from app.services.chaos import ChaosAction, ChaosAssertion, ChaosPlan, PlannedNetworkFault
+from app.services.fault_workload import require_workload_capability, validate_workload_receipt, validate_workload_payload
+from app.services.fault_execution_report import build_fault_execution_report
 from app.services.chaos_topology_runtime import ChaosTopologyHandle
 from app.services.chaos_recording_adapter import ChaosRecordingAdapter
 from app.services.execution_queue import ExecutionContext
@@ -232,10 +234,12 @@ class ChaosActionExecutor:
             fault_id = str(fault.get("id") or "")
             if not fault_type or not fault_id:
                 raise ValueError("performance fault requires id and type")
+            validate_workload_payload(fault)
             if node.bridge_device_id in self._active_performance_faults:
                 raise RuntimeError(f"Chaos role already has an active fault: {action.role_id}")
             capability_state = self.bridge.query_performance_fault(node.bridge_device_id)
             capabilities = capability_state.get("capabilities") or {}
+            require_workload_capability(fault, capabilities)
             if capabilities.get(fault_type) is not True:
                 reason = capabilities.get(f"{fault_type}_reason") or "runtime unavailable"
                 raise RuntimeError(
@@ -282,14 +286,17 @@ class ChaosActionExecutor:
             finished = self.bridge.wait_performance_fault_finished(
                 node.bridge_device_id,
                 active["request_id"],
-                max(10.0, duration + 5.0),
+                max(10.0, duration + float(fault.get("stop_timeout_seconds", 5)) + 5.0),
             )
+            fault_report = build_fault_execution_report(fault, active["started_event"], finished)
+            self._append(artifact_dir / "fault_execution_reports.jsonl", fault_report)
             if finished.get("event") != "performance_fault_stopped":
                 raise RuntimeError(f"performance fault did not restore cleanly: {finished}")
             restored_state = self.bridge.query_performance_fault(node.bridge_device_id)
+            workload_evidence = validate_workload_receipt(fault, finished)
             restoration_verified = (
                 finished.get("restoration_verified") is True
-                if str(fault.get("type") or "") == "world_time_dilation"
+                if str(fault.get("type") or "") in {"world_time_dilation", "gpu"}
                 else True
             )
             restored = restored_state.get("active") is False and restoration_verified
@@ -306,10 +313,13 @@ class ChaosActionExecutor:
             receipt = {
                 "fault_id": str(fault.get("id") or ""),
                 "fault_type": str(fault.get("type") or ""),
+                "requested_fault": fault,
                 "started_event": active["started_event"],
                 "stopped_event": finished,
                 "restored_state": restored_state,
                 "restored": restored,
+                "workload_evidence": workload_evidence,
+                "fault_report": fault_report,
                 "overlay": overlay,
             }
         elif action.action == "resume_replay":
@@ -627,7 +637,11 @@ class ChaosAssertionEvaluator:
                 assertion = entry["assertion"]
                 window = assertion.within_seconds or observation_seconds
                 deadline = origin + window
-                continuous = phase == "during_fault" and observation_seconds > 0
+                continuous = phase in {"during_fault", "cooldown"} and observation_seconds > 0
+                # A fault may outlive its planned end when an earlier action runs
+                # late. Keep observing until the scheduler actually stops it.
+                if phase == "during_fault" and stop_event is not None:
+                    deadline = float("inf")
                 window_ended = self.clock() >= deadline or (stop_event is not None and stop_event.is_set())
                 if continuous and window_ended and entry.get("last"):
                     record = dict(entry["last"], final=True, passed=not entry["violation"])
@@ -645,7 +659,7 @@ class ChaosAssertionEvaluator:
                     if node is None or not node.ready:
                         raise RuntimeError("observer role is not ready")
                     if continuous and window_ended:
-                        raise TimeoutError("fault ended before any observation was collected")
+                        raise TimeoutError("observation window ended before any sample was collected")
                     if window and self.clock() > deadline:
                         raise TimeoutError("observation deadline exceeded")
                     state = self.bridge.query_state(
@@ -693,8 +707,11 @@ class ChaosAssertionEvaluator:
                     ChaosActionExecutor._append(artifact_dir / "assertion_results.jsonl", record)
                     del pending[key]
             if pending:
-                next_deadline = min(origin + (e["assertion"].within_seconds or observation_seconds)
-                                    for e in pending.values())
+                next_deadline = min(
+                    float("inf") if phase == "during_fault" and stop_event is not None
+                    else origin + (e["assertion"].within_seconds or observation_seconds)
+                    for e in pending.values()
+                )
                 self.sleep(min(0.25, max(0, next_deadline - self.clock())))
         return [results[a.assertion_id] for a in assertions]
 

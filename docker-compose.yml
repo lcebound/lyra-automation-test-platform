@@ -104,7 +104,7 @@ services:
       MCP_HOST: 0.0.0.0
       MCP_PORT: 8010
       PLATFORM_API_URL: ${AGENT_API_URL:-http://host.docker.internal:18080}
-      PLATFORM_SERVICE_TOKEN: ${AGENT_SERVICE_TOKEN}
+      PLATFORM_SERVICE_TOKEN: ${AGENT_SERVICE_TOKEN:-}
       PLATFORM_PROJECT_ID: ${AGENT_DEFAULT_PROJECT_ID:-default}
 
   agent-worker:

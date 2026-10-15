@@ -17,7 +17,11 @@ SERVER_EVIDENCE_METRICS = {
 }
 
 
-def evaluate_phase(metrics: dict[str, Any], definition: LoadScenarioDefinition) -> dict[str, Any]:
+def evaluate_phase(
+    metrics: dict[str, Any], definition: LoadScenarioDefinition, *,
+    require_server_action_outcomes: bool = True, require_full_window_availability: bool = True,
+    require_combat_shots: bool = True,
+) -> dict[str, Any]:
     slo = definition.slo
     reasons: list[str] = []
     target_users = int(metrics.get("target_users") or 0)
@@ -40,12 +44,16 @@ def evaluate_phase(metrics: dict[str, Any], definition: LoadScenarioDefinition) 
         reasons.append(
             f"actual users reached {achievement:.1%}, below {required_connect_rate:.1%}"
         )
-    if target_users > 0 and availability < slo.minimum_target_achievement_rate:
+    if require_full_window_availability and target_users > 0 and availability < slo.minimum_target_achievement_rate:
         reasons.append(
             f"behavior availability {availability:.2%} is below {slo.minimum_target_achievement_rate:.2%}"
         )
     if target_users > 0 and definition.executor == "unreal_headless" and action_evidence <= 0:
         reasons.append("no ReplayBridge replay_step evidence was observed")
+    if require_server_action_outcomes and target_users > 0 and definition.executor == "unreal_headless" and (
+        action_success_rate is None or not metrics.get("action_outcomes_complete")
+    ):
+        reasons.append("action success rate is unavailable without explicit attempt and success counters")
     if action_success_rate is not None and float(action_success_rate) < slo.action_success_rate:
         reasons.append(
             f"action success rate {float(action_success_rate):.2%} is below {slo.action_success_rate:.2%}"
@@ -58,7 +66,7 @@ def evaluate_phase(metrics: dict[str, Any], definition: LoadScenarioDefinition) 
             f"confirmed action rate {action_rate_per_user:.4f}/active-user-second is below "
             f"{slo.minimum_action_rate_per_active_user_second:.4f}"
         )
-    if autonomous_bots > 0 and confirmed_shots <= 0:
+    if require_combat_shots and autonomous_bots > 0 and confirmed_shots <= 0:
         reasons.append("autonomous combat bots produced no confirmed shot evidence")
     if slo.p95_latency_ms is not None and p95 is not None and float(p95) > slo.p95_latency_ms:
         reasons.append(f"startup P95 {float(p95):.2f} ms exceeds {slo.p95_latency_ms:.2f} ms")
@@ -78,23 +86,40 @@ def build_capacity_report(
     limit_capacity: int | None = None
     limit_has_evidence = False
     evidence_gaps: list[str] = []
+    phase_starts: dict[str, int] = {}
+    phase_durations: dict[str, float] = {}
+    previous_target = 0
+    for phase in definition.phases:
+        phase_starts[phase.name] = previous_target if phase.start_users is None else phase.start_users
+        phase_durations[phase.name] = float(phase.duration_seconds)
+        previous_target = phase.target_users
     for result in phase_results:
         metrics = result.get("metrics") or {}
         evaluation = result.get("evaluation") or evaluate_phase(metrics, definition)
         target = int(metrics.get("target_users") or result.get("target_users") or 0)
+        start_users = int(result.get("start_users", phase_starts.get(str(result.get("name")), target)))
+        observed_seconds = float(metrics.get("sampled_seconds") or result.get("duration_seconds") or phase_durations.get(str(result.get("name")), 0))
+        capacity_eligible = (
+            target > 0 and start_users == target
+            and observed_seconds >= definition.safety.minimum_capacity_hold_seconds
+        )
         server_metrics = metrics.get("server_metrics") or {}
         expected_rooms = _summary_value(server_metrics, "rooms_expected", "maximum")
         sampled_rooms = _summary_value(server_metrics, "rooms_sampled", "minimum")
         server_evidence = any(
             isinstance(server_metrics.get(key), dict) for key in SERVER_EVIDENCE_METRICS
         )
+        window_coverage = metrics.get("server_evidence_coverage_rate")
         server_evidence_complete = server_evidence and (
             expected_rooms is None
             or (sampled_rooms is not None and sampled_rooms >= expected_rooms)
-        )
+        ) and (window_coverage is None or float(window_coverage) >= 1.0)
         point = {
             "phase": result.get("name"),
+            "start_users": start_users,
             "target_users": target,
+            "capacity_eligible": capacity_eligible,
+            "observed_seconds": round(observed_seconds, 3),
             "actual_users": int(metrics.get("max_active_users") or 0),
             "observed_action_rate_per_second": round(float(metrics.get("observed_action_rate_per_second") or 0), 4),
             "action_rate_per_active_user_second": round(
@@ -102,6 +127,7 @@ def build_capacity_report(
             ),
             "behavior_availability_rate": round(float(metrics.get("behavior_availability_rate") or 0), 6),
             "action_success_rate": metrics.get("action_success_rate"),
+            "action_outcomes_complete": bool(metrics.get("action_outcomes_complete")),
             "action_evidence_count": int(metrics.get("action_evidence_count") or 0),
             "p95_startup_latency_ms": metrics.get("p95_startup_latency_ms"),
             "p99_startup_latency_ms": metrics.get("p99_startup_latency_ms"),
@@ -147,18 +173,34 @@ def build_capacity_report(
             and point["actual_users"] >= target * definition.slo.minimum_target_achievement_rate
         ) if target > 0 else True
         points.append(point)
-        if target > 0 and point["passed"] and point["behavior_evidence"]:
+        if capacity_eligible and point["passed"] and point["behavior_evidence"] and (
+            execution_source != "real" or point["action_outcomes_complete"]
+        ):
             safe_capacity = max(safe_capacity, target)
-        elif target > 0 and limit_capacity is None:
+        elif (
+            capacity_eligible and limit_capacity is None
+            and point["behavior_evidence"] and point["action_outcomes_complete"]
+        ):
             limit_capacity = target
-            limit_has_evidence = point["action_evidence_count"] > 0
+            limit_has_evidence = True
         if target > 0 and not point["behavior_evidence"]:
             evidence_gaps.append(f"{point['phase']}: insufficient confirmed BotClient behavior")
+        if target > 0 and execution_source == "real" and not point["action_outcomes_complete"]:
+            evidence_gaps.append(f"{point['phase']}: server action attempt/success counters unavailable")
 
     positive_points = [point for point in points if point["target_users"] > 0]
-    safe_points = [point for point in positive_points if point["passed"] and point["behavior_evidence"]]
+    eligible_points = [point for point in positive_points if point["capacity_eligible"]]
+    safe_points = [
+        point for point in eligible_points
+        if point["passed"] and point["behavior_evidence"]
+        and (execution_source != "real" or point["action_outcomes_complete"])
+    ]
     behavior_evidence = bool(safe_points)
     official = execution_source == "real" and behavior_evidence
+    if positive_points and not eligible_points:
+        evidence_gaps.append(
+            f"no steady hold phase of at least {definition.safety.minimum_capacity_hold_seconds:g} seconds"
+        )
     if limit_capacity is not None and not limit_has_evidence:
         evidence_gaps.append("limit point: no behavior success/failure evidence")
     has_server_resources = any(point["server_resource_evidence"] for point in positive_points)
@@ -216,12 +258,14 @@ def build_capacity_report(
         },
         "points": points,
         "bottleneck_diagnosis": diagnose_capacity(phase_results),
-        "passed": official and safe_capacity > 0 and limit_capacity is None,
+        "passed": official and safe_capacity > 0 and limit_capacity is None and all(
+            point["passed"] for point in positive_points
+        ),
         "message": (
             "Capacity result is based on real BotClient behavior confirmed by ReplayBridge."
             if official
             else (
-                "Real BotClient behavior was not confirmed, so this run is not an official capacity result."
+                "Real run did not satisfy steady hold and verified action SLO requirements."
                 if execution_source == "real"
                 else "Simulated BotClient data is for workflow validation only and is not an official capacity result."
             )

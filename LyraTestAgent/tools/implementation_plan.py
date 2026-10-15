@@ -9,7 +9,6 @@ from LyraTestAgent.tools.api_capabilities import select_allowed_api_sources
 from LyraTestAgent.tools.implementation_spec import (
     ImplementationSpec,
     build_implementation_spec,
-    execution_sequence_for_requirements,
 )
 from LyraTestAgent.tools.plan_verifier import verify_execution_plan
 from LyraTestAgent.tools.requirement_contract import RequirementContract, compile_requirement_contracts
@@ -71,6 +70,7 @@ class ExecutionNode:
     outputs: list[str] = field(default_factory=list)
     evidence_ids: list[str] = field(default_factory=list)
     candidate_ids: list[str] = field(default_factory=list)
+    asset_ids: list[str] = field(default_factory=list)
     status: str = "unresolved"
     requirement_ids: list[str] = field(default_factory=list)
     preconditions: list[str] = field(default_factory=list)
@@ -130,6 +130,7 @@ class ImplementationPlan:
     exploration: dict[str, Any] = field(default_factory=dict)
     constraints: dict[str, Any] = field(default_factory=dict)
     plan_verification: dict[str, Any] = field(default_factory=dict)
+    capability_assets: dict[str, Any] = field(default_factory=dict)
 
     @property
     def ready(self) -> bool:
@@ -161,6 +162,7 @@ class ImplementationPlan:
             "exploration": self.exploration,
             "constraints": self.constraints,
             "plan_verification": self.plan_verification,
+            "capability_assets": self.capability_assets,
         }
 
     @classmethod
@@ -190,6 +192,7 @@ class ImplementationPlan:
             exploration=dict(value.get("exploration") or {}),
             constraints=dict(value.get("constraints") or {}),
             plan_verification=dict(value.get("plan_verification") or {}),
+            capability_assets=dict(value.get("capability_assets") or {}),
         )
 
 
@@ -198,8 +201,15 @@ def build_implementation_plan(
     project_root: Path,
     similar_tests: list[dict[str, Any]],
     related_sources: list[dict[str, Any]],
+    capability_asset_search: dict[str, Any] | None = None,
 ) -> ImplementationPlan:
+    from LyraTestAgent.tools.capability_assets import compose_capability_assets
+
     contracts = compile_requirement_contracts(testspec)
+    asset_composition = compose_capability_assets(
+        [item.to_dict() for item in contracts],
+        list((capability_asset_search or {}).get("candidates") or []),
+    ) if capability_asset_search is not None else {}
     reference = _best_reference(project_root, similar_tests)
     legacy_spec = build_implementation_spec(testspec, project_root, similar_tests, related_sources)
     allowed_sources, hints = select_allowed_api_sources(
@@ -209,8 +219,17 @@ def build_implementation_plan(
     evidence, candidates = _capability_evidence(contracts, allowed_sources, hints, legacy_spec)
     _merge_verified_capabilities(contracts, allowed_sources, evidence, candidates)
     nodes, edges, gaps = _execution_graph(contracts, legacy_spec, candidates, evidence, bool(reference))
+    asset_ids_by_requirement: dict[str, list[str]] = {}
+    for asset in asset_composition.get("candidates", []):
+        for requirement_id in asset.get("matched_requirements", []):
+            asset_ids_by_requirement.setdefault(str(requirement_id), []).append(str(asset["asset_id"]))
+    nodes = [
+        replace(node, asset_ids=asset_ids_by_requirement.get(node.requirement_id, []))
+        if node.operator != "oracle" else node
+        for node in nodes
+    ]
     graph = {"nodes": [item.to_dict() for item in nodes], "edges": [item.to_dict() for item in edges]}
-    plan_verification = verify_execution_plan([item.to_dict() for item in contracts], graph)
+    plan_verification = verify_execution_plan([item.to_dict() for item in contracts], graph, [item.to_dict() for item in evidence])
     confidence = plan_verification.coverage
     all_resolved = plan_verification.ready
     has_candidates = any(item.status in {"source_verified", "reference_verified"} for item in candidates)
@@ -272,6 +291,7 @@ def build_implementation_plan(
             "target_module": testspec.target_module,
         },
         plan_verification=plan_verification.to_dict(),
+        capability_assets=asset_composition,
     )
 
 
@@ -285,10 +305,9 @@ def promote_plan_with_bindings(
     evidence = [dict(item) for item in current.evidence]
     for binding in implementation_spec.bindings:
         if binding and _binding_is_resolved(binding):
-            functions = binding.functions or ([""] if binding.binding_kind == "no_op" else [])
-            for index, function in enumerate(functions):
-                symbol = binding.symbols[min(index, len(binding.symbols) - 1)] if binding.symbols else ""
-                header = binding.headers[min(index, len(binding.headers) - 1)] if binding.headers else ""
+            atomic = binding.api_bindings if binding.binding_kind != "no_op" else []
+            for item in atomic:
+                symbol, function, header = item.owner, item.signature, item.header
                 evidence_id = _stable_id("generated_binding", binding.requirement_id, symbol, function)
                 evidence.append(CapabilityEvidence(
                     evidence_id=evidence_id,
@@ -347,7 +366,7 @@ def promote_plan_with_bindings(
         "nodes": [item.to_dict() for item in node_objects],
         "edges": [item.to_dict() for item in edge_objects],
     }
-    verification = verify_execution_plan(current.requirements, graph)
+    verification = verify_execution_plan(current.requirements, graph, evidence)
     unresolved_ids = {
         str(item.get("requirement_id") or "")
         for item in current.requirements
@@ -467,9 +486,9 @@ def _capability_evidence(
                 candidate_id=_stable_id("candidate", contract.requirement_id, binding.reference_file),
                 requirement_id=contract.requirement_id,
                 role=_role(contract.phase),
-                symbol=binding.symbols[0] if binding.symbols else "",
-                function=binding.functions[0] if binding.functions else "",
-                header=binding.headers[0] if binding.headers else "",
+                symbol=binding.api_bindings[0].owner if binding.api_bindings else "",
+                function=binding.api_bindings[0].signature if binding.api_bindings else "",
+                header=binding.api_bindings[0].header if binding.api_bindings else "",
                 evidence_ids=[evidence_id],
                 confidence=0.95,
                 status="reference_verified",
@@ -608,12 +627,19 @@ def _execution_graph(
     candidate_by_requirement: dict[str, list[CapabilityCandidate]] = {}
     for candidate in candidates:
         candidate_by_requirement.setdefault(candidate.requirement_id, []).append(candidate)
-    order = [
-        str(item.get("requirement_id") or "")
-        for item in execution_sequence_for_requirements(
-            [(item.requirement_id, item.phase, item.goal) for item in contracts]
-        )
-    ]
+    by_action: dict[str, list[str]] = {
+        item.requirement_id: [] for item in contracts if item.phase == "act"
+    }
+    trailing: list[str] = []
+    for item in contracts:
+        if item.phase == "assert":
+            (by_action[item.checkpoint_after] if item.checkpoint_after in by_action else trailing).append(item.requirement_id)
+    order = [item.requirement_id for item in contracts if item.phase == "arrange"]
+    for item in contracts:
+        if item.phase == "act":
+            order.append(item.requirement_id)
+            order.extend(by_action[item.requirement_id])
+    order.extend(trailing)
     order_index = {requirement_id: index for index, requirement_id in enumerate(order)}
     ordered_contracts = sorted(contracts, key=lambda item: order_index.get(item.requirement_id, len(order_index)))
     nodes: list[ExecutionNode] = []
@@ -655,17 +681,27 @@ def _execution_graph(
                 no_op_reason=binding.no_op_reason,
             ))
         else:
-            functions = list(binding.functions) if binding_resolved and binding else ([selected.function] if selected and selected.function else [""])
-            symbols = list(binding.symbols) if binding_resolved and binding else ([selected.symbol] if selected and selected.symbol else [""])
-            for index, function in enumerate(functions, 1):
-                symbol = symbols[min(index - 1, len(symbols) - 1)] if symbols else ""
+            atomic = list(binding.api_bindings) if binding_resolved and binding else []
+            pairs = [(item.owner, item.signature) for item in atomic] if atomic else (
+                [(selected.symbol, selected.function)] if selected and selected.function else [("", "")]
+            )
+            for index, (symbol, function) in enumerate(pairs, 1):
                 matching_candidates = [
                     item for item in values if item.symbol == symbol and item.function == function
                 ]
-                evidence_ids = list(dict.fromkeys(
-                    [evidence_id for item in matching_candidates for evidence_id in item.evidence_ids]
-                    or ([item.evidence_id for item in evidence if item.requirement_id == contract.requirement_id] if bound else [])
-                ))
+                pair_evidence_items = [item for item in evidence if (
+                    item.requirement_id == contract.requirement_id
+                    and item.symbol == symbol and item.function == function
+                    and item.role == _role(contract.phase)
+                )]
+                evidence_ids = list(dict.fromkeys([
+                    *[evidence_id for item in matching_candidates for evidence_id in item.evidence_ids],
+                    *[item.evidence_id for item in pair_evidence_items],
+                ]))
+                pair_evidence = any(
+                    item.level in {"source_verified", "reference_verified", "mutation_verified", "regression_verified"}
+                    for item in pair_evidence_items
+                )
                 operator_nodes.append(ExecutionNode(
                     node_id=f"OP-{contract.requirement_id}-{operator_type.upper()}-{index}",
                     requirement_id=contract.requirement_id,
@@ -681,7 +717,7 @@ def _execution_graph(
                     effects=[f"invoked:{symbol}.{function}"] if function else [],
                     evidence_ids=evidence_ids,
                     candidate_ids=[item.candidate_id for item in values[:12]],
-                    status="resolved" if bound and bool(symbol and function) else "unresolved",
+                    status="resolved" if bound and bool(symbol and function) and pair_evidence else "unresolved",
                 ))
         requirement_nodes = list(operator_nodes)
         for index in range(1, len(operator_nodes)):
@@ -709,7 +745,7 @@ def _execution_graph(
             if previous_terminal:
                 edges.append(ExecutionEdge(previous_terminal, requirement_nodes[0].node_id, "sequence"))
             previous_terminal = requirement_nodes[-1].node_id
-        if not bound:
+        if not bound or any(node.status != "resolved" for node in operator_nodes):
             kind = {"arrange": "setup_path", "act": "command_path", "assert": "observer_oracle_path"}[contract.phase]
             gaps.append(EvidenceGap(
                 gap_id=f"GAP-{len(gaps) + 1}",
@@ -736,7 +772,11 @@ def _binding_is_resolved(binding: Any) -> bool:
             and bool(str(getattr(binding, "no_op_reason", "") or "").strip())
             and not list(getattr(binding, "functions", []) or [])
         )
-    return bool(list(getattr(binding, "symbols", []) or []) and list(getattr(binding, "functions", []) or []))
+    atomic = list(getattr(binding, "api_bindings", []) or [])
+    return bool(atomic) and all(
+        item.owner and item.signature and item.header and item.access not in {"private", "protected"}
+        for item in atomic
+    )
 
 
 def _best_reference(project_root: Path, similar_tests: list[dict[str, Any]]) -> dict[str, Any] | None:

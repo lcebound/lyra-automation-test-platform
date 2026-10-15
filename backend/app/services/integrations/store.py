@@ -42,6 +42,8 @@ class IntegrationEventStore:
         ).fetchone()
         if native is None:
             return None
+        if not self._after_activation(dict(native)):
+            return None
         mapping = conn.execute(
             "SELECT * FROM integration_runs WHERE native_kind = 'test_case' AND native_id = ?",
             (run_id,),
@@ -123,6 +125,8 @@ class IntegrationEventStore:
             return None
         status = str(payload.get("status") or "unknown")
         if status not in {"passed", "failed", "canceled", "skipped"}:
+            return None
+        if not self._after_activation(payload):
             return None
         project_id = os.getenv("AGENT_DEFAULT_PROJECT_ID", "default").strip() or "default"
         mapping = conn.execute(
@@ -222,6 +226,32 @@ class IntegrationEventStore:
             return 0
         repaired = 0
         with self.database.connect() as conn:
+            for row in conn.execute(
+                "SELECT * FROM test_case_runs WHERE status IN ('passed', 'failed', 'canceled', 'skipped')"
+            ).fetchall():
+                native = dict(row)
+                before = conn.execute(
+                    "SELECT COUNT(*) FROM integration_runs WHERE native_kind = 'test_case' AND native_id = ?",
+                    (row["id"],),
+                ).fetchone()[0]
+                latest = conn.execute(
+                    "SELECT s.result FROM integration_result_snapshots s JOIN integration_runs r "
+                    "ON r.external_run_id = s.external_run_id WHERE r.native_kind = 'test_case' "
+                    "AND r.native_id = ? ORDER BY s.revision DESC LIMIT 1",
+                    (row["id"],),
+                ).fetchone()
+                if latest is not None:
+                    recorded = json.loads(str(latest["result"]))
+                    if recorded.get("raw_status") == row["status"] and recorded.get("finished_at") == row["finished_at"]:
+                        # Read-time enrichment must not repeatedly trigger an unchanged terminal result.
+                        continue
+                captured = self.capture_catalog_result(
+                    conn, run_id=str(row["id"]), status=str(row["status"]),
+                    result_summary=str(row["result_summary"] or ""),
+                    log_excerpt=str(row["log_excerpt"] or ""),
+                    performance_summary=json.loads(str(native.get("performance_summary") or "{}")),
+                )
+                repaired += int(before == 0 and captured is not None)
             rows = conn.execute(
                 "SELECT namespace, id, payload FROM runtime_tasks "
                 "WHERE namespace IN ('basic_run', 'automation_run', 'buildgraph_run')"
@@ -232,10 +262,10 @@ class IntegrationEventStore:
                     "SELECT COUNT(*) FROM integration_runs WHERE native_kind = ? AND native_id = ?",
                     (row["namespace"], row["id"]),
                 ).fetchone()[0]
-                self.capture_runtime_result(
+                captured = self.capture_runtime_result(
                     conn, namespace=str(row["namespace"]), task_id=str(row["id"]), payload=payload
                 )
-                repaired += int(before == 0 and payload.get("status") in {"passed", "failed", "canceled", "skipped"})
+                repaired += int(before == 0 and captured is not None)
             for row in conn.execute(
                 "SELECT * FROM ci_pipelines WHERE status IN ('passed', 'failed', 'canceled', 'skipped')"
             ).fetchall():
@@ -243,10 +273,10 @@ class IntegrationEventStore:
                     "SELECT COUNT(*) FROM integration_runs WHERE native_kind = 'ci_pipeline' AND native_id = ?",
                     (row["id"],),
                 ).fetchone()[0]
-                self.capture_runtime_result(
+                captured = self.capture_runtime_result(
                     conn, namespace="ci_pipeline", task_id=str(row["id"]), payload=dict(row)
                 )
-                repaired += int(before == 0)
+                repaired += int(before == 0 and captured is not None)
             for row in conn.execute(
                 "SELECT * FROM execution_jobs WHERE status = 'failed' AND attempt >= max_attempts"
             ).fetchall():
@@ -256,11 +286,25 @@ class IntegrationEventStore:
                 ).fetchone()[0]
                 payload = dict(row)
                 payload["summary"] = payload.get("error") or "Execution job exhausted retries"
-                self.capture_runtime_result(
+                captured = self.capture_runtime_result(
                     conn, namespace="execution_job", task_id=str(row["id"]), payload=payload
                 )
-                repaired += int(before == 0)
+                repaired += int(before == 0 and captured is not None)
         return repaired
+
+    @staticmethod
+    def _after_activation(payload: dict[str, Any]) -> bool:
+        """A configured activation boundary prevents retroactively triggering old runs."""
+        boundary = os.getenv("AGENT_INTEGRATION_FROM", "").strip()
+        if not boundary:
+            return True
+        finished = payload.get("finished_at")
+        if not finished:
+            return False
+        def parse(value: str) -> datetime:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+        return parse(str(finished)) >= parse(boundary)
 
     def process_next_trigger(self, worker_id: str = "integration-worker") -> dict[str, Any] | None:
         now = utc_now()
@@ -301,7 +345,11 @@ class IntegrationEventStore:
             result = json.loads(str(snapshot["result"]))
             rules = self._rules(conn, run["project_id"])
             parent_pipeline_id = self._ci_parent_for_child(conn, run)
-            if parent_pipeline_id:
+            subscribed_kinds = {value.strip() for value in os.getenv("AGENT_AUTO_TRIGGER_NATIVE_KINDS", "").split(",") if value.strip()}
+            if subscribed_kinds and run.get("native_kind") not in subscribed_kinds:
+                from app.services.integrations.trigger_policy import TriggerDecision
+                decision = TriggerDecision((), "native_kind_not_subscribed")
+            elif parent_pipeline_id:
                 from app.services.integrations.trigger_policy import TriggerDecision
                 decision = TriggerDecision((), f"ci_parent_aggregates_failure:{parent_pipeline_id}")
             else:

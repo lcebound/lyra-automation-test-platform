@@ -3,13 +3,16 @@ from __future__ import annotations
 import http.client
 import ipaddress
 import json
+import logging
 import os
 import re
 import socket
 import ssl
 import time
 from dataclasses import dataclass
-from typing import Any
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 
@@ -19,6 +22,33 @@ class LlmClientError(RuntimeError):
 
 class LlmConfigurationError(LlmClientError):
     pass
+
+
+class LlmHttpError(LlmClientError):
+    def __init__(self, status: int, detail: str, retry_after: float | None = None) -> None:
+        super().__init__(f"LLM 请求失败：HTTP {status} {detail[:1000]}")
+        self.status = status
+        self.retry_after = retry_after
+        self.retryable = status == 429 or 500 <= status < 600
+
+
+class LlmResponseTruncated(LlmClientError):
+    pass
+
+
+class LlmRequestTimeout(LlmClientError):
+    def __init__(self, phase: str, seconds: float) -> None:
+        super().__init__(f"LLM 请求超时：阶段={phase}，已等待 {seconds:.1f} 秒。")
+        self.phase = phase
+        self.retryable = True
+
+
+class LlmStreamError(LlmClientError):
+    def __init__(self, code: str) -> None:
+        safe_code = code if re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", code) else "unknown"
+        super().__init__(f"LLM 流式响应返回错误事件：code={safe_code}。")
+        self.provider_code = safe_code
+        self.retryable = not any(word in safe_code.lower() for word in ("invalid", "denied", "quota", "auth", "inspection"))
 
 
 _PROVIDER_HOSTS = {
@@ -32,6 +62,7 @@ _PROVIDER_HOSTS = {
     "openai": {"api.openai.com"},
 }
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -74,6 +105,10 @@ def _validate_llm_endpoint(provider: str, base_url: str) -> _ValidatedLlmEndpoin
                 "自定义 LLM 地址未获准；请由运维在 LYRA_LLM_ALLOWED_HOSTS 中配置精确主机名。"
             )
     if hostname not in allowed_hosts:
+        if provider == "qwen":
+            raise LlmConfigurationError(
+                f"通义千问预设只允许 dashscope.aliyuncs.com；专属域名 {hostname!r} 请选自定义兼容接口，并由运维加入 LYRA_LLM_ALLOWED_HOSTS。"
+            )
         raise LlmConfigurationError(f"LLM 主机 {hostname!r} 不在供应商允许名单中。")
 
     try:
@@ -103,6 +138,9 @@ def _validate_llm_endpoint(provider: str, base_url: str) -> _ValidatedLlmEndpoin
 
 
 def _post_json(endpoint: _ValidatedLlmEndpoint, payload: dict[str, Any], api_key: str, timeout: int) -> dict[str, Any]:
+    started = time.monotonic()
+    deadline = started + timeout
+    phase = "connect"
     context = ssl.create_default_context()
     connection = http.client.HTTPSConnection(
         endpoint.hostname,
@@ -129,33 +167,134 @@ def _post_json(endpoint: _ValidatedLlmEndpoint, payload: dict[str, Any], api_key
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
-                "Accept": "application/json",
+                "Accept": "text/event-stream" if payload.get("stream") else "application/json",
             },
         )
+        phase = "response_headers"
+        _set_remaining_timeout(connection, deadline, started, phase)
         response = connection.getresponse()
-        raw_body = response.read(_MAX_RESPONSE_BYTES + 1)
+        phase = "response_body"
+        if 200 <= response.status < 300 and payload.get("stream"):
+            return _read_stream(response, connection, deadline, started)
+        raw_body = b"".join(_read_response_chunks(response, connection, deadline, started, phase))
         if len(raw_body) > _MAX_RESPONSE_BYTES:
             raise LlmClientError("LLM 响应超过 4 MiB 限制。")
         decoded = raw_body.decode("utf-8", errors="replace")
         if not 200 <= response.status < 300:
             # http.client never follows redirects, so a provider cannot redirect
             # the authenticated request to an internal or otherwise unapproved host.
-            raise LlmClientError(f"LLM 请求失败：HTTP {response.status} {decoded[:1000]}")
+            retry_after = response.getheader("Retry-After") if hasattr(response, "getheader") else None
+            try:
+                delay = max(0.0, min(30.0, float(retry_after))) if retry_after else None
+            except ValueError:
+                try:
+                    until = parsedate_to_datetime(retry_after)
+                    delay = max(0.0, min(30.0, (until - datetime.now(timezone.utc)).total_seconds()))
+                except (TypeError, ValueError, OverflowError):
+                    delay = None
+            raise LlmHttpError(response.status, decoded, delay)
         value = json.loads(decoded)
         if not isinstance(value, dict):
             raise LlmClientError("LLM HTTP 响应必须是 JSON object。")
         return value
     except (LlmClientError, json.JSONDecodeError):
         raise
+    except TimeoutError as exc:
+        raise LlmRequestTimeout(phase, time.monotonic() - started) from exc
     except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
         raise LlmClientError(f"LLM 请求失败：{exc}") from exc
     finally:
         connection.close()
 
 
+def _set_remaining_timeout(connection: Any, deadline: float, started: float, phase: str) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise LlmRequestTimeout(phase, time.monotonic() - started)
+    if getattr(connection, "sock", None) is not None:
+        connection.sock.settimeout(remaining)
+
+
+def _read_response_chunks(response: Any, connection: Any, deadline: float, started: float, phase: str):
+    size = 0
+    while True:
+        _set_remaining_timeout(connection, deadline, started, phase)
+        try:
+            chunk = response.read1(65536) if hasattr(response, "read1") else response.read(_MAX_RESPONSE_BYTES + 1)
+        except TimeoutError as exc:
+            raise LlmRequestTimeout(phase, time.monotonic() - started) from exc
+        size += len(chunk)
+        if size > _MAX_RESPONSE_BYTES:
+            raise LlmClientError("LLM 响应超过 4 MiB 限制。")
+        if not chunk:
+            return
+        yield chunk
+        if not hasattr(response, "read1"):
+            return
+
+
+def _read_stream(response: Any, connection: Any, deadline: float, started: float) -> dict[str, Any]:
+    """Assemble SSE deltas; no partial JSON is promoted to a completed response."""
+    pending = b""
+    content: list[str] = []
+    body: dict[str, Any] = {"choices": []}
+    finish_reason = None
+    for chunk in _read_response_chunks(response, connection, deadline, started, "stream_body"):
+        pending += chunk
+        while b"\n" in pending:
+            line, pending = pending.split(b"\n", 1)
+            line = line.strip()
+            if not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                if not finish_reason:
+                    raise LlmResponseTruncated("LLM 流式响应缺少 finish_reason。")
+                body["choices"] = [{"finish_reason": finish_reason, "message": {"content": "".join(content)}}]
+                return body
+            event = json.loads(data.decode("utf-8"))
+            if not isinstance(event, dict):
+                raise LlmClientError("LLM 流式响应必须为 JSON object。")
+            if event.get("error"):
+                error = event["error"]
+                raise LlmStreamError(str(error.get("code") or error.get("type") or "unknown") if isinstance(error, dict) else "unknown")
+            if event.get("id"):
+                body["id"] = event["id"]
+            if isinstance(event.get("usage"), dict):
+                body["usage"] = event["usage"]
+            for choice in event.get("choices") or []:
+                if choice.get("index", 0) != 0:
+                    continue
+                delta = choice.get("delta") or {}
+                if isinstance(delta.get("content"), str):
+                    content.append(delta["content"])
+                if choice.get("finish_reason"):
+                    finish_reason = choice["finish_reason"]
+    raise LlmResponseTruncated("LLM 流式响应在 [DONE] 之前中断。")
+
+
 def has_llm_config(config: dict[str, Any] | None) -> bool:
     normalized = _normalize_config(config or {})
     return bool(normalized.get("api_key") and normalized.get("model") and normalized.get("base_url"))
+
+
+def validate_llm_config(config: dict[str, Any]) -> None:
+    normalized = _normalize_config(config)
+    if not str(normalized.get("api_key") or "").strip():
+        raise LlmConfigurationError("未配置 LLM API Key。")
+    if not str(normalized.get("model") or "").strip():
+        raise LlmConfigurationError("未配置 LLM 模型。")
+    base_url = str(normalized.get("base_url") or "").strip().rstrip("/")
+    if not base_url:
+        raise LlmConfigurationError("未配置 LLM Base URL。")
+    _validate_llm_endpoint(str(normalized.get("provider") or "").strip().lower(), base_url)
+
+
+def probe_llm_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Exercise authentication, model selection and JSON response before creating a job."""
+    validate_llm_config(config)
+    chat_json(config=config, system_prompt="只返回 JSON。", user_prompt='返回 {"ok":true}', timeout_seconds=15)
+    return {"ok": True, "model": str(config.get("model") or "")}
 
 
 def chat_json(
@@ -165,6 +304,24 @@ def chat_json(
     user_prompt: str,
     temperature: float = 0.1,
     timeout_seconds: int = 90,
+    on_response: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    controller = config.get("_call_controller")
+    arguments = dict(config=config, system_prompt=system_prompt, user_prompt=user_prompt,
+                     temperature=temperature, timeout_seconds=timeout_seconds, on_response=on_response)
+    if callable(controller):
+        return controller(_chat_json, **arguments)
+    return _chat_json(**arguments)
+
+
+def _chat_json(
+    *,
+    config: dict[str, Any],
+    system_prompt: str,
+    user_prompt: str,
+    temperature: float = 0.1,
+    timeout_seconds: int = 90,
+    on_response: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     if config.get("mock_response"):
         value = config["mock_response"]
@@ -196,6 +353,26 @@ def chat_json(
         "temperature": temperature,
         "response_format": {"type": "json_object"},
     }
+    stream = normalized.get("stream", str(normalized.get("provider") or "").lower() in {"qwen", "compatible"})
+    if not isinstance(stream, bool):
+        raise LlmConfigurationError("stream 必须是布尔值。")
+    if stream:
+        payload.update(stream=True, stream_options={"include_usage": True})
+    if "enable_thinking" in normalized:
+        if provider := str(normalized.get("provider") or "").strip().lower():
+            if provider not in {"qwen", "compatible"}:
+                raise LlmConfigurationError(f"{provider} 未声明支持 enable_thinking 参数。")
+        if not isinstance(normalized["enable_thinking"], bool):
+            raise LlmConfigurationError("enable_thinking 必须是布尔值。")
+        payload["enable_thinking"] = normalized["enable_thinking"]
+    if "max_tokens" in normalized:
+        try:
+            max_tokens = int(normalized["max_tokens"])
+        except (ValueError, TypeError) as exc:
+            raise LlmConfigurationError("max_tokens 必须是正整数。") from exc
+        if not 1 <= max_tokens <= 65536:
+            raise LlmConfigurationError("max_tokens 必须在 1 到 65536 之间。")
+        payload["max_tokens"] = max_tokens
     started = time.perf_counter()
     outcome = "error"
     try:
@@ -206,7 +383,26 @@ def chat_json(
         except Exception as exc:
             raise LlmClientError(f"LLM 请求失败：{exc}") from exc
 
+        choices = body.get("choices") or []
+        finish_reason = choices[0].get("finish_reason") if choices and isinstance(choices[0], dict) else ""
+        usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+        _LOG.info(
+            "lyra_llm_response provider=%s model=%s request_id=%s finish_reason=%s prompt_tokens=%s completion_tokens=%s",
+            str(normalized.get("provider") or "unknown"), model, str(body.get("id") or ""),
+            str(finish_reason or ""), usage.get("prompt_tokens"), usage.get("completion_tokens"),
+        )
+        if on_response is not None:
+            on_response({
+                "request_id": str(body.get("id") or "")[:128],
+                "finish_reason": str(finish_reason or "")[:64],
+                "usage": {
+                    key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                    if isinstance(usage.get(key), int) and not isinstance(usage.get(key), bool)
+                },
+            })
         content = _extract_content(body)
+        if finish_reason == "length":
+            raise LlmResponseTruncated("LLM 输出达到 token 上限，JSON 可能被截断。")
         result = _parse_json_object(content)
         outcome = "ok"
         return result

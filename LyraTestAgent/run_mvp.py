@@ -108,7 +108,10 @@ def run_mvp(args: argparse.Namespace) -> dict[str, Any]:
         related_sources,
         limit=max(args.source_limit, 20),
     )
-    implementation_plan = build_implementation_plan(testspec, project_root, similar_tests, related_sources)
+    from LyraTestAgent.tools.capability_assets import retrieve_capability_assets
+
+    asset_search = retrieve_capability_assets(args.request, project_root, methods_index)
+    implementation_plan = build_implementation_plan(testspec, project_root, similar_tests, related_sources, asset_search)
     if implementation_plan.ready and not implementation_plan.requires_synthesis:
         generated = generate_cqtest_patch(
             testspec,

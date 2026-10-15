@@ -72,6 +72,40 @@ class MainApiTests(unittest.TestCase):
         self.assertIn("/api/agent-investigations/{investigation_id}/cancel", paths)
         self.assertIn("/api/agent-investigations/{investigation_id}/reopen", paths)
 
+    def test_cors_preflight_needs_no_token_but_actual_request_does(self) -> None:
+        with patch.object(main_module, "api_token", "reader"), patch.object(main_module, "admin_token", "admin"):
+            headers = {"Origin": main_module.allowed_origins[0],
+                       "Access-Control-Request-Method": "GET",
+                       "Access-Control-Request-Headers": "x-lyra-token"}
+            preflight = self.client.options("/api/execution/nodes", headers=headers)
+            self.assertEqual(preflight.status_code, 200, preflight.text)
+            self.assertEqual(preflight.headers["access-control-allow-origin"], headers["Origin"])
+            self.assertEqual(self.client.get("/api/execution/nodes").status_code, 401)
+            self.assertEqual(self.client.get("/api/execution/nodes", headers={"X-Lyra-Token": "reader"}).status_code, 200)
+            headers["Origin"] = "https://untrusted.invalid"
+            self.assertEqual(self.client.options("/api/execution/nodes", headers=headers).status_code, 400)
+
+    def test_agent_non_json_gateway_error_returns_service_unavailable(self) -> None:
+        import httpx
+
+        with patch("app.services.integrations.agent_client.httpx.request",
+                   return_value=httpx.Response(502, text="<html>Bad Gateway</html>")):
+            response = self.client.post("/api/agent-investigations", json={"goal": "Investigate failure"})
+        self.assertEqual(response.status_code, 503, response.text)
+        self.assertNotIn("<html>", response.text)
+
+    def test_queue_cancel_updates_the_design_task_projection(self) -> None:
+        from app.services.test_design.schemas import TestDesignJobCreate
+
+        with patch("app.services.test_design.orchestrator.validate_llm_config"):
+            job = main_module.test_design_orchestrator.create_job(TestDesignJobCreate(
+                title="queued cancellation", content="开火后弹药减少", llm={"provider": "fixture"}))
+        queue_key = job.result["queue_job_key"]
+        queued = main_module.execution_queue.get_by_key(queue_key)
+        response = self.client.post(f"/api/execution/jobs/{queued['id']}/cancel")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(main_module.test_design_orchestrator.get_job(job.id)["status"], "CANCELLED")
+
     def test_agent_investigation_projection_is_available_to_operator_ui(self) -> None:
         response = self.client.get("/api/agent-investigations", params={"project_id": "default"})
         self.assertEqual(response.status_code, 200, response.text)

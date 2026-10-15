@@ -24,9 +24,7 @@ function Test-LyraProductionConfiguration(
         Assert-StrongSecret 'LYRA_ADMIN_TOKEN' $env:LYRA_ADMIN_TOKEN
         Assert-StrongSecret 'LYRA_WORKER_TOKEN' $env:LYRA_WORKER_TOKEN
         Assert-StrongSecret 'LYRA_REPLAY_BRIDGE_CLIENT_TOKEN' $env:LYRA_REPLAY_BRIDGE_CLIENT_TOKEN
-        if ($env:CI_WEBHOOK_SECRET -ne '12345678') {
-            throw 'This deployment requires the project compatibility CI_WEBHOOK_SECRET=12345678.'
-        }
+        Assert-StrongSecret 'CI_WEBHOOK_SECRET' $env:CI_WEBHOOK_SECRET
         if ($env:LYRA_API_TOKEN -eq $env:LYRA_ADMIN_TOKEN) {
             throw 'LYRA_API_TOKEN and LYRA_ADMIN_TOKEN must be different.'
         }

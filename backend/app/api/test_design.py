@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Body, HTTPException, Query
+from typing import Any
+
+from LyraTestAgent.tools.llm_client import LlmClientError, LlmConfigurationError, LlmHttpError, probe_llm_config
 
 from app.services.test_design.orchestrator import TestDesignOrchestrator
 from app.services.test_design.schemas import (
@@ -15,11 +18,23 @@ from app.services.test_design.schemas import (
 def create_test_design_router(service: TestDesignOrchestrator) -> APIRouter:
     router = APIRouter(prefix="/api/test-design", tags=["test-design"])
 
+    @router.post("/llm/preflight")
+    def preflight_llm(payload: dict[str, Any] = Body(...)):
+        try:
+            return probe_llm_config(payload)
+        except LlmConfigurationError as exc:
+            raise HTTPException(status_code=400, detail=f"配置错误：{exc}") from exc
+        except LlmHttpError as exc:
+            category = "authentication" if exc.status in {401, 403} else "model_or_parameters" if exc.status == 400 else "provider"
+            raise HTTPException(status_code=400, detail=f"{category}：{exc}") from exc
+        except LlmClientError as exc:
+            raise HTTPException(status_code=400, detail=f"连接或响应错误：{exc}") from exc
+
     @router.post("/jobs", status_code=202)
     def create_job(payload: TestDesignJobCreate):
         try:
             return service.create_job(payload)
-        except ValueError as exc:
+        except (ValueError, LlmConfigurationError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/jobs")
@@ -39,6 +54,15 @@ def create_test_design_router(service: TestDesignOrchestrator) -> APIRouter:
         if result is None:
             raise HTTPException(status_code=404, detail="Test design job not found")
         return result
+
+    @router.post("/jobs/{job_id}/retry-partial", status_code=202)
+    def retry_partial(job_id: str, payload: dict[str, Any] = Body(...)):
+        try:
+            return service.retry_partial(job_id, dict(payload.get("llm") or {}))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Test design job not found") from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @router.get("/jobs/{job_id}/confirmations")
     def get_confirmations(job_id: str):
@@ -88,6 +112,8 @@ def create_test_design_router(service: TestDesignOrchestrator) -> APIRouter:
             return service.batch_review(payload.case_ids, payload.decision, payload.comment)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=f"Test design case not found: {exc.args[0]}") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @router.post("/cases/{case_id}/route")
     def route_case(case_id: str):

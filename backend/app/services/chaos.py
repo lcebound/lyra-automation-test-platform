@@ -6,6 +6,7 @@ import random
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from app.services.fault_workload import FaultWorkload, validate_workload
 
 
 RoleKind = Literal["dedicated_server", "android_client", "windows_client"]
@@ -17,7 +18,7 @@ NetworkFaultType = Literal[
     "disconnect",
 ]
 LinkDirection = Literal["source_to_target", "target_to_source", "bidirectional"]
-AssertionPhase = Literal["steady_state", "during_fault", "recovery"]
+AssertionPhase = Literal["steady_state", "during_fault", "recovery", "cooldown"]
 
 CHAOS_FAULT_GROUPS: tuple[dict[str, Any], ...] = (
     {
@@ -30,7 +31,7 @@ CHAOS_FAULT_GROUPS: tuple[dict[str, Any], ...] = (
         "label": "资源压力",
         "types": [
             "game_thread_cpu", "render_thread_cpu", "gpu", "memory_retention",
-            "memory_churn", "disk_io",
+            "memory_churn", "memory_bandwidth", "disk_io",
         ],
     },
     {
@@ -124,6 +125,14 @@ CHAOS_FAULT_CATALOG: tuple[dict[str, Any], ...] = (
         "max_duration_seconds": 30, "patterns": ["sustained", "burst"],
         "supported_role_kinds": ["windows_client", "android_client", "dedicated_server"],
         "evidence": ["agent_started_event", "processed_bytes", "operation_count", "restored"],
+    },
+    {
+        "type": "memory_bandwidth", "label": "内存读写带宽", "category": "ue",
+        "provider": "LyraTestAgent", "field": "intensity", "strength_label": "逻辑读写预算",
+        "unit": "MiB/s", "default": 256, "minimum": 0.001, "maximum": 4096,
+        "max_duration_seconds": 30, "patterns": ["sustained", "burst", "ramp"],
+        "supported_role_kinds": ["windows_client", "android_client", "dedicated_server"],
+        "evidence": ["agent_started_event", "workload_evidence", "restored"],
     },
     {
         "type": "disk_io", "label": "同步磁盘 I/O", "category": "ue",
@@ -374,6 +383,8 @@ class ChaosAssertion(StrictModel):
             raise ValueError("within_seconds is only valid for recovery assertions")
         if self.phase == "steady_state" and self.fault_id is not None:
             raise ValueError("steady_state assertion cannot reference a fault_id")
+        if self.phase == "cooldown" and self.fault_id is not None:
+            raise ValueError("cooldown assertion cannot reference a fault_id")
         return self
 
 
@@ -599,6 +610,7 @@ class ChaosFaultChainStep(StrictModel):
         "gpu",
         "memory_retention",
         "memory_churn",
+        "memory_bandwidth",
         "disk_io",
         "synchronous_asset_load",
         "forced_gc",
@@ -621,6 +633,9 @@ class ChaosFaultChainStep(StrictModel):
         "sustained", "burst", "ramp", "step", "growth", "recover"
     ] = "sustained"
     asset_path: str = Field(default="", max_length=1024)
+    workload: FaultWorkload | None = None
+    workload_version: Literal[1, 2, 3] = 1
+    stop_timeout_seconds: float = Field(default=5, ge=0.05, le=30)
 
     @model_validator(mode="after")
     def validate_strength(self) -> "ChaosFaultChainStep":
@@ -633,7 +648,21 @@ class ChaosFaultChainStep(StrictModel):
         if required is None:
             raise ValueError(f"fault chain step {self.type} requires its strength value")
         definition = CHAOS_FAULT_BY_TYPE[self.type]
+        if self.workload is not None or self.type == "memory_bandwidth":
+            self.workload_version = max(2, self.workload_version)
+            if self.workload is None:
+                self.workload = FaultWorkload()
+        elif self.workload_version >= 2:
+            self.workload = FaultWorkload()
+        if self.workload is not None:
+            self.workload_version = max(self.workload_version, self.workload.required_version)
+            if self.workload.phase_duration is not None and "duration_seconds" not in self.model_fields_set:
+                self.duration_seconds = self.workload.phase_duration
+        validate_workload(self.type, self.duration_seconds, self.pattern,
+                          self.intensity if self.intensity is not None else definition.get("default"), self.workload)
         if self.type in PERFORMANCE_CHAOS_TYPES:
+            if self.duration_seconds < 0.25:
+                raise ValueError("UE performance fault duration must be at least 0.25 seconds")
             if self.duration_seconds > definition["max_duration_seconds"]:
                 raise ValueError(
                     "UE performance fault duration cannot exceed "
@@ -931,6 +960,9 @@ def generate_chaos_case(
                     }
                 )
             else:
+                workload_payload = step.workload.model_dump() if step.workload else None
+                if step.workload and "seed" not in step.workload.model_fields_set:
+                    workload_payload["seed"] = (request.seed + step_index - 1) % (2**31)
                 actions.extend(
                     [
                         {
@@ -948,6 +980,9 @@ def generate_chaos_case(
                                     else CHAOS_FAULT_BY_TYPE[step.type]["default"],
                                     "asset_path": step.asset_path,
                                     "pattern": step.pattern,
+                                    "workload_version": step.workload_version,
+                                    "stop_timeout_seconds": step.stop_timeout_seconds,
+                                    "workload": workload_payload,
                                 }
                             },
                         },

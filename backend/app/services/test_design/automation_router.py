@@ -5,21 +5,14 @@ from typing import Any
 import re
 
 from app.services.test_design.schemas import AutomationDecision, GameTestCase, TestKnowledgeContext
+from app.services.test_design.capability_catalog import CAPABILITIES, LEGACY_ALIASES, RUNNER_CAPABILITIES
 
 
 class AutomationRouter:
     """Evidence-constrained runner selection; this is deliberately not an LLM classifier."""
 
     def __init__(self, capability_registry: dict[str, Any] | None = None) -> None:
-        self.capabilities = capability_registry or {
-            "cqtest": {
-                "state_oracle", "component_fixture", "gameplay_tag", "health", "damage",
-                "weapon", "inventory", "input_action", "test_lifecycle",
-            },
-            "replay_bridge": {"input_action", "movement", "camera", "interaction", "checkpoint", "state_query"},
-            "gauntlet": {"packaged_build", "multi_client", "dedicated_server", "long_running"},
-            "performance": {"csv_profiler", "trace", "fps", "frame_time", "memory"},
-        }
+        self.capabilities = RUNNER_CAPABILITIES if capability_registry is None else capability_registry
 
     def route(
         self,
@@ -35,6 +28,10 @@ class AutomationRouter:
                 case, "blocked", 1.0, required, set(), required,
                 case.automation.reason or "用例声明存在阻塞。",
             )
+        if case.automation.eligibility == "manual":
+            return self._decision(case, "manual", 1.0, required, set(), set(), "用例声明为人工执行；需要人工更新资格后才能路由。")
+        if not required:
+            return self._decision(case, "manual", 0.0, required, set(), set(), "尚未声明动作、观测和夹具所需能力，自动化可行性未评估。")
 
         if case.case_type == "performance":
             return self._match(case, "performance", required, "性能用例需要采集窗口和性能执行驱动。", knowledge)
@@ -56,7 +53,7 @@ class AutomationRouter:
         knowledge: TestKnowledgeContext | None,
     ) -> AutomationDecision:
         available = set(self.capabilities.get(runner, set()))
-        missing: set[str] = set()
+        missing: set[str] = set(case.automation.missing_capabilities)
         matched_evidence: set[str] = set()
         for requirement in required:
             categories = self._canonical_capabilities(requirement)
@@ -79,7 +76,7 @@ class AutomationRouter:
         knowledge_refs = sorted(value for value in matched_evidence if value.startswith("TK-"))
         if knowledge_refs:
             evidence_note = f" 已匹配历史 TestIR：{'、'.join(knowledge_refs)}。"
-        return self._decision(case, runner, 0.92 if knowledge_refs else 0.9, required, matched_evidence, set(), reason + evidence_note)
+        return self._decision(case, runner, 0.72 if knowledge_refs else 0.55, required, matched_evidence, set(), reason + evidence_note + " 当前仅为 Runner 候选，尚未验证 API 绑定与运行环境。")
 
     @staticmethod
     def _decision(
@@ -102,19 +99,21 @@ class AutomationRouter:
             required_environment=case.environment.model_dump(),
             reason=reason,
             human_confirmation_required=decision in {"blocked", "manual"},
+            readiness="blocked" if decision == "blocked" else "candidate" if decision not in {"manual"} else "unassessed",
         )
 
     @staticmethod
     def _canonical_capabilities(requirement: str) -> set[str]:
         value = requirement.strip().lower()
-        canonical = {
-            "state_oracle", "component_fixture", "gameplay_tag", "health", "damage",
-            "weapon", "inventory", "input_action", "test_lifecycle", "movement", "camera",
-            "interaction", "checkpoint", "state_query", "packaged_build", "multi_client",
-            "dedicated_server", "long_running", "csv_profiler", "trace", "fps", "frame_time", "memory",
-        }
-        if value in canonical:
+        if value in CAPABILITIES:
             return {value}
+        if value in LEGACY_ALIASES:
+            return set(LEGACY_ALIASES[value])
+        # Older manually authored cases used natural-language labels. Keep their
+        # routing compatibility; new model output is validated against exact IDs.
+        # Never infer support for an unknown machine ID merely from substrings.
+        if re.fullmatch(r"[a-z0-9_]+", value):
+            return set()
         categories: set[str] = set()
         rules = {
             "component_fixture": r"出生|玩家|pawn|world|角色|初始化|准备|加载",

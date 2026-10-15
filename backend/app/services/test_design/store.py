@@ -6,6 +6,7 @@ import uuid
 from typing import Any
 
 from app.database import Database
+from app.services.execution_queue import ExecutionCancelled
 from app.services.test_design.block_service import content_digest
 from app.services.test_design.schemas import (
     GameTestCase,
@@ -107,33 +108,20 @@ class TestDesignStore:
         error: str | None = None,
         progress: dict[str, Any] | None = None,
         result: dict[str, Any] | None = None,
+        queue_lease: tuple[str, str, int] | None = None,
     ) -> TestDesignJob | None:
-        current = self.get_job(job_id)
-        if current is None:
-            return None
-        values = {
-            "status": status if status is not None else current.status,
-            "summary": summary if summary is not None else current.summary,
-            "error": error if error is not None else current.error,
-            "progress": progress if progress is not None else current.progress,
-            "result": result if result is not None else current.result,
-        }
+        values = {"status": status, "summary": summary, "error": error,
+                  "progress": _json(progress) if progress is not None else None,
+                  "result": _json(result) if result is not None else None,
+                  "updated_at": utc_now()}
+        values = {key: value for key, value in values.items() if value is not None}
         with self._lock, self.database.connect() as connection:
+            if queue_lease is not None and not self._queue_lease_valid(connection, queue_lease):
+                raise ExecutionCancelled("Worker 租约已失效，不能发布任务状态。")
             connection.execute(
-                """
-                UPDATE test_design_jobs
-                SET status = ?, summary = ?, error = ?, progress = ?, result = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    values["status"],
-                    values["summary"],
-                    values["error"],
-                    _json(values["progress"]),
-                    _json(values["result"]),
-                    utc_now(),
-                    job_id,
-                ),
+                "UPDATE test_design_jobs SET " + ", ".join(f"{key} = ?" for key in values)
+                + " WHERE id = ? AND cancel_requested = 0",
+                (*values.values(), job_id),
             )
         return self.get_job(job_id)
 
@@ -146,6 +134,17 @@ class TestDesignStore:
         with self.database.connect() as connection:
             rows = connection.execute(
                 "SELECT * FROM test_design_jobs ORDER BY updated_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [self._job_from_row(row) for row in rows]
+
+    def jobs_in_states(self, states: set[str]) -> list[TestDesignJob]:
+        if not states:
+            return []
+        placeholders = ", ".join("?" for _ in states)
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                f"SELECT * FROM test_design_jobs WHERE status IN ({placeholders}) ORDER BY updated_at DESC",
+                sorted(states),
             ).fetchall()
         return [self._job_from_row(row) for row in rows]
 
@@ -343,6 +342,45 @@ class TestDesignStore:
                     ),
                 )
 
+    def replace_unit_cases(
+        self, job_id: str, unit_id: str, cases: list[GameTestCase],
+        validation: dict[str, Any], decisions: dict[str, dict[str, Any]],
+        queue_lease: tuple[str, str, int] | None = None,
+    ) -> bool:
+        """Commit one validated Unit without disturbing completed sibling Units."""
+        now = utc_now()
+        with self._lock, self.database.connect() as connection:
+            if queue_lease is not None and not self._queue_lease_valid(connection, queue_lease):
+                return False
+            row = connection.execute(
+                "SELECT cancel_requested FROM test_design_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if row is None or int(row[0] or 0):
+                return False
+            connection.execute(
+                "DELETE FROM test_design_case_revisions WHERE case_id IN "
+                "(SELECT id FROM test_design_cases WHERE job_id = ? AND source_unit_id = ?)",
+                (job_id, unit_id),
+            )
+            connection.execute(
+                "DELETE FROM test_design_cases WHERE job_id = ? AND source_unit_id = ?",
+                (job_id, unit_id),
+            )
+            for case in cases:
+                connection.execute(
+                    """INSERT INTO test_design_cases(
+                        id, job_id, source_unit_id, title, priority, case_type, review_status,
+                        version, payload, validation, automation_decision, automation_task_id,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        case.case_id, job_id, unit_id, case.title, case.priority, case.case_type,
+                        case.review_status, case.version, _json(case.model_dump()), _json(validation),
+                        _json(decisions.get(case.case_id, {})), "", now, now,
+                    ),
+                )
+        return True
+
     def cases(self, job_id: str) -> list[dict[str, Any]]:
         with self.database.connect() as connection:
             rows = connection.execute(
@@ -355,7 +393,13 @@ class TestDesignStore:
             row = connection.execute("SELECT * FROM test_design_cases WHERE id = ?", (case_id,)).fetchone()
         return self._case_from_row(row) if row is not None else None
 
-    def update_case(self, case_id: str, case: GameTestCase, *, actor: str, reason: str) -> dict[str, Any]:
+    def update_case(
+        self, case_id: str, case: GameTestCase, *, actor: str, reason: str,
+        require_active_job: bool = False,
+        queue_lease: tuple[str, str, int] | None = None,
+        validation: dict[str, Any] | None = None,
+        automation_decision: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         current = self.case(case_id)
         if current is None:
             raise KeyError(case_id)
@@ -364,6 +408,16 @@ class TestDesignStore:
         payload = case.model_copy(update={"case_id": case_id, "version": next_version}).model_dump()
         now = utc_now()
         with self._lock, self.database.connect() as connection:
+            if queue_lease is not None and not self._queue_lease_valid(connection, queue_lease):
+                raise ValueError("Worker 租约已失效，不能保存 AI 修复。")
+            if require_active_job:
+                job = connection.execute(
+                    """SELECT j.cancel_requested FROM test_design_jobs j
+                    JOIN test_design_cases c ON c.job_id = j.id WHERE c.id = ?""",
+                    (case_id,),
+                ).fetchone()
+                if job is None or int(job[0] or 0):
+                    raise ValueError("任务已取消，不能保存 AI 修复。")
             connection.execute(
                 """
                 INSERT INTO test_design_case_revisions(
@@ -372,20 +426,38 @@ class TestDesignStore:
                 """,
                 (str(uuid.uuid4()), case_id, next_version, actor, reason, _json(before), _json(payload), now),
             )
-            connection.execute(
+            updated = connection.execute(
                 """
                 UPDATE test_design_cases
-                SET title = ?, priority = ?, case_type = ?, review_status = ?, version = ?, payload = ?, updated_at = ?
-                WHERE id = ?
+                SET title = ?, priority = ?, case_type = ?, review_status = ?, version = ?, payload = ?,
+                    validation = ?, automation_decision = ?, automation_task_id = '', updated_at = ?
+                WHERE id = ? AND version = ?
                 """,
                 (
                     payload["title"], payload["priority"], payload["case_type"], payload["review_status"],
-                    next_version, _json(payload), now, case_id,
+                    next_version, _json(payload),
+                    _json(validation if validation is not None else current["validation"]),
+                    _json(automation_decision if automation_decision is not None else current["automation_decision"]),
+                    now, case_id, int(before.get("version") or 1),
                 ),
             )
+            if updated.rowcount != 1:
+                raise ValueError("用例版本已变化，请重新读取后再修复。")
         return self.case(case_id)  # type: ignore[return-value]
 
-    def set_case_review_status(self, case_ids: list[str], status: str) -> list[dict[str, Any]]:
+    @staticmethod
+    def _queue_lease_valid(connection: Any, lease: tuple[str, str, int]) -> bool:
+        lock = " FOR UPDATE" if connection.dialect == "mysql" else ""
+        row = connection.execute(
+            """SELECT id FROM execution_jobs
+            WHERE id = ? AND status = 'running' AND lease_owner = ?
+              AND fencing_token = ? AND cancel_requested = 0
+              AND lease_expires_at >= ?""" + lock,
+            (*lease, utc_now()),
+        ).fetchone()
+        return row is not None
+
+    def set_case_review_status(self, case_ids: list[str], status: str, *, comment: str = "") -> list[dict[str, Any]]:
         values: list[dict[str, Any]] = []
         for case_id in case_ids:
             current = self.case(case_id)
@@ -393,8 +465,26 @@ class TestDesignStore:
                 raise KeyError(case_id)
             case = GameTestCase.model_validate(current["case"])
             updated = case.model_copy(update={"review_status": status})
-            values.append(self.update_case(case_id, updated, actor="human", reason=f"batch review: {status}"))
+            values.append(self.update_case(case_id, updated, actor="human", reason=f"batch review: {status}; {comment}"))
         return values
+
+    def set_generated_review_status(
+        self, case_id: str, status: str, *, queue_lease: tuple[str, str, int] | None = None,
+    ) -> None:
+        current = self.case(case_id)
+        if current is None:
+            raise KeyError(case_id)
+        payload = dict(current["case"])
+        payload["review_status"] = status
+        with self._lock, self.database.connect() as connection:
+            if queue_lease is not None and not self._queue_lease_valid(connection, queue_lease):
+                raise ExecutionCancelled("Worker 租约已失效，不能发布评审结果。")
+            connection.execute(
+                "UPDATE test_design_cases SET review_status = ?, payload = ?, updated_at = ? "
+                "WHERE id = ? AND version = ? AND review_status = ? "
+                "AND EXISTS (SELECT 1 FROM test_design_jobs j WHERE j.id = test_design_cases.job_id AND j.cancel_requested = 0)",
+                (status, _json(payload), utc_now(), case_id, current["case"]["version"], current["case"]["review_status"]),
+            )
 
     def set_automation_task(self, case_id: str, task_id: str) -> None:
         with self._lock, self.database.connect() as connection:
@@ -403,10 +493,15 @@ class TestDesignStore:
                 (task_id, utc_now(), case_id),
             )
 
-    def set_automation_decision(self, case_id: str, decision: dict[str, Any]) -> None:
+    def set_automation_decision(
+        self, case_id: str, decision: dict[str, Any], *, queue_lease: tuple[str, str, int] | None = None,
+    ) -> None:
         with self._lock, self.database.connect() as connection:
+            if queue_lease is not None and not self._queue_lease_valid(connection, queue_lease):
+                raise ExecutionCancelled("Worker 租约已失效，不能发布路由结果。")
             connection.execute(
-                "UPDATE test_design_cases SET automation_decision = ?, updated_at = ? WHERE id = ?",
+                "UPDATE test_design_cases SET automation_decision = ?, updated_at = ? WHERE id = ? "
+                "AND EXISTS (SELECT 1 FROM test_design_jobs j WHERE j.id = test_design_cases.job_id AND j.cancel_requested = 0)",
                 (_json(decision), utc_now(), case_id),
             )
 
@@ -424,9 +519,12 @@ class TestDesignStore:
         return bool(row and int(row[0] or 0))
 
     def append_checkpoint(
-        self, job_id: str, *, step_name: str, status: str, idempotency_key: str, payload: dict[str, Any]
+        self, job_id: str, *, step_name: str, status: str, idempotency_key: str, payload: dict[str, Any],
+        queue_lease: tuple[str, str, int] | None = None,
     ) -> dict[str, Any]:
         with self._lock, self.database.connect() as connection:
+            if queue_lease is not None and not self._queue_lease_valid(connection, queue_lease):
+                raise ExecutionCancelled("Worker 租约已失效，不能发布检查点。")
             existing = connection.execute(
                 "SELECT sequence, payload FROM test_design_checkpoints WHERE job_id = ? AND idempotency_key = ?",
                 (job_id, idempotency_key),

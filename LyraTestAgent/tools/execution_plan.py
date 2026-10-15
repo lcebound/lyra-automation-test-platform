@@ -31,7 +31,7 @@ def infer_execution_plan(
 ) -> ExecutionPlan:
     text = _strip_cpp_comments(_added_text_from_patch(patch_text))
     evidence: list[str] = []
-    haystack_parts = [text]
+    haystack_parts: list[str] = []
 
     for test in similar_tests or []:
         haystack_parts.append(str(test.get("name") or ""))
@@ -42,13 +42,20 @@ def infer_execution_plan(
             haystack_parts.append(str(implementation.get("run_filter") or ""))
             haystack_parts.append(str(implementation.get("class") or ""))
 
-    haystack = " ".join(haystack_parts).lower()
-    if "eautomationtestflags::clientcontext" in text.lower():
+    reference_haystack = " ".join(haystack_parts).lower()
+    test_context = cqtest_context(patch_text)
+    network_namespace = bool(test_context and ".network" in test_context[0].lower())
+    client_context = "eautomationtestflags::clientcontext" in text.lower()
+    if client_context:
         evidence.append("CQTest uses EAutomationTestFlags::ClientContext")
-    if any(keyword in haystack for keyword in ("network", "client", "server", "packaged", "multiclient", "multi_client")):
+    network_requested = network_namespace or any(
+        keyword in reference_haystack
+        for keyword in ("network", "client_server", "dedicated_server", "packaged", "multiclient", "multi_client")
+    ) or bool(re.search(r"\b(?:UNetDriver|NM_Client|NM_DedicatedServer|GetNetMode|ServerConnection|RemoteClient)\b", text))
+    if network_requested:
         evidence.append("Similar implementation or generated test indicates network/client-server execution")
 
-    if evidence and "CQTest uses EAutomationTestFlags::ClientContext" in evidence:
+    if client_context and network_requested:
         steps = _client_server_steps(patch_text, similar_tests or [])
         return ExecutionPlan(
             mode="client_server",
@@ -60,6 +67,20 @@ def infer_execution_plan(
             ),
             evidence=evidence,
             steps=steps,
+        )
+
+    if client_context:
+        return ExecutionPlan(
+            mode="game",
+            required_runner="game_cmd",
+            can_run_with_editor_cmd=True,
+            reason="The test needs a game client context, with no multiplayer requirement in its evidence.",
+            evidence=evidence,
+            steps=[{
+                "name": "run_game_automation",
+                "runner": "game_cmd",
+                "automation_name": cqtest_automation_name("", patch_text),
+            }],
         )
 
     if "eautomationtestflags::editorcontext" in text.lower():

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from LyraTestAgent.tools.packaged_client_server_runner import (
     _parse_run_log,
@@ -13,8 +15,10 @@ from LyraTestAgent.tools.ue_test_runner import (
     _automation_list_contains,
     cqtest_automation_name,
     evaluate_automation_result,
+    run_automation_discovery,
     run_automation_test,
 )
+from LyraTestAgent.tools.execution_plan import infer_execution_plan
 
 
 LOCAL_GENERATED_PATCH = """diff --git a/Plugins/GameFeatures/ShooterTests/Source/ShooterTestsRuntime/Private/Generated/Sample.cpp b/Plugins/GameFeatures/ShooterTests/Source/ShooterTestsRuntime/Private/Generated/Sample.cpp
@@ -52,7 +56,65 @@ new file mode 100644
 """
 
 
+STANDALONE_CLIENT_PATCH = PATCH.replace(
+    '"Project.CQTest.ShooterTests.Generated.Network"',
+    '"Project.CQTest.ShooterTests.Generated"',
+)
+
+
 class UeTestRunnerTests(unittest.TestCase):
+    def test_headless_commands_wait_for_queue_completion_instead_of_immediate_quit(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            config = Path(temp)/'config.json'
+            config.write_text(json.dumps({'editor_cmd':'UnrealEditor-Cmd.exe','project_path':'Sample.uproject'}),encoding='utf8')
+            for response in (
+                run_automation_discovery(config,'Sample',execute=False,patch_text=LOCAL_GENERATED_PATCH),
+                run_automation_test(config,'Sample',execute=False,patch_text=LOCAL_GENERATED_PATCH),
+            ):
+                self.assertIn('-TestExit=Automation Test Queue Empty',response['command'])
+                self.assertIn('-nosound',response['command'])
+                self.assertFalse(any('; Quit' in argument for argument in response['command']))
+
+    def test_isolated_workspace_keeps_discovery_and_run_logs_inside_run(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            run_root = Path(temp) / "isolated-run"
+            run_root.mkdir()
+            config = run_root / "lyra_paths.json"
+            config.write_text(json.dumps({
+                "editor_cmd": "UnrealEditor-Cmd.exe",
+                "project_path": "LyraStarterGame.uproject",
+                "execution_source_project_root": str(Path(temp) / "source"),
+            }), encoding="utf-8")
+            discovery = run_automation_discovery(
+                config, "Lyra.Generated.Local", execute=False, patch_text=LOCAL_GENERATED_PATCH,
+            )
+            run = run_automation_test(
+                config, "Lyra.Generated.Local", execute=False, patch_text=LOCAL_GENERATED_PATCH,
+            )
+            expected_dir = run_root / "LyraTestAgent" / "generated" / "logs"
+            self.assertEqual(Path(discovery["log_path"]).parent, expected_dir)
+            self.assertEqual(Path(run["log_path"]).parent, expected_dir)
+
+    def test_discovery_requires_successful_editor_exit_even_when_listed(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config_dir = root / "LyraTestAgent" / "config"
+            config_dir.mkdir(parents=True)
+            config = config_dir / "lyra_paths.json"
+            config.write_text(json.dumps({
+                "editor_cmd": "UnrealEditor-Cmd.exe", "project_path": "LyraStarterGame.uproject",
+            }), encoding="utf-8")
+            name = cqtest_automation_name("Lyra.Generated.Local", LOCAL_GENERATED_PATCH)
+            output = f"LogAutomationCommandLine: Display: \t'{name}'"
+            completed = subprocess.CompletedProcess([], 1, stdout=output, stderr="")
+            with patch("LyraTestAgent.tools.ue_test_runner.subprocess.run", return_value=completed):
+                result = run_automation_discovery(
+                    config, "Lyra.Generated.Local", execute=True, patch_text=LOCAL_GENERATED_PATCH,
+                )
+            self.assertTrue(result["listed"])
+            self.assertFalse(result["found"])
+            self.assertEqual(result["status"], "failed")
+
     def test_return_code_zero_without_explicit_test_success_is_failure(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             log = Path(temp) / "run.log"
@@ -156,6 +218,11 @@ class UeTestRunnerTests(unittest.TestCase):
             )
         )
         self.assertFalse(_automation_list_contains(output, "Project.CQTest.ShooterTests.Generated.Missing"))
+        name = "Project.CQTest.ShooterTests.Generated.FLyraGenerated_Local.B_Test_RepeatedCrouchFiveTimes"
+        self.assertFalse(_automation_list_contains(
+            f'LogInit: Command Line: -ExecCmds="Automation List; Quit" -ABSLOG=automation_discovery_{name}.log',
+            name,
+        ))
 
     def test_client_context_command_uses_game_mode(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -183,6 +250,12 @@ class UeTestRunnerTests(unittest.TestCase):
             "Project.CQTest.ShooterTests.Generated.Network.FLyraGenerated_Sample.B_Test_FireDamage",
         )
         self.assertTrue(str(result["log_path"]).endswith(".log"))
+
+    def test_standalone_client_context_uses_single_game_process(self) -> None:
+        plan = infer_execution_plan(STANDALONE_CLIENT_PATCH)
+        self.assertEqual(plan.mode, "game")
+        self.assertEqual(plan.required_runner, "game_cmd")
+        self.assertTrue(plan.can_run_with_editor_cmd)
 
     def test_client_server_test_requires_packaged_runner(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

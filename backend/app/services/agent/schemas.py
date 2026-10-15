@@ -15,6 +15,7 @@ class AgentTaskRequest(BaseModel):
 
 
 class TestSpecReviewRequest(BaseModel):
+    llm: dict[str, Any] = Field(default_factory=dict)
     testspec: dict[str, Any] = Field(default_factory=dict)
     review_comments: list[str] = Field(default_factory=list)
 
@@ -26,6 +27,7 @@ class AgentRegenerateRequest(BaseModel):
 
 
 class PatchApprovalRequest(BaseModel):
+    llm: dict[str, Any] = Field(default_factory=dict)
     execute_build: bool = False
     execute_test: bool = False
     review_comments: list[str] = Field(default_factory=list)

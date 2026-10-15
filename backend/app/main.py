@@ -175,6 +175,9 @@ app.add_middleware(
 
 @app.middleware("http")
 async def require_api_token(request: Request, call_next):
+    if request.method == "OPTIONS" and request.headers.get("access-control-request-method"):
+        # Browser preflight has no credentials; CORS validates its origin/headers.
+        return await call_next(request)
     public_path = request.url.path in {
         "/",
         "/api/health",
@@ -471,10 +474,12 @@ agent_orchestrator = AgentOrchestrator(
     catalog_service=test_catalog_service,
     automation_service=automation_service,
     database=platform_database,
+    job_queue=execution_queue,
 )
 test_design_orchestrator = TestDesignOrchestrator(
     database=platform_database,
     agent_orchestrator=agent_orchestrator,
+    job_queue=execution_queue,
 )
 
 
@@ -493,8 +498,11 @@ def create_execution_worker(
         "test_run_batch": test_run_batch_service.execute_job,
         "ci_pipeline": ci_pipeline_service.execute_pipeline_job,
         "integration_submit": integration_runs.execute_delegated_submit,
+        "test_design_generation": test_design_orchestrator.execute_queue_job,
+        "agent_generation": agent_orchestrator.generation_jobs.execute,
     }
     executor_handlers = {
+        "agent_execution": agent_orchestrator.generation_jobs.execute,
         "basic_run": test_runner.execute_job,
         "automation_run": automation_service.execute_automation_job,
         "buildgraph_run": automation_service.execute_buildgraph_job,
@@ -612,6 +620,11 @@ def create_agent_investigation(request: AgentInvestigationCreateRequest):
     return _agent_call(lambda: agent_service.create(
         project_id=request.project_id, goal=request.goal, scope=request.scope, budget=request.budget,
     ))
+
+
+@app.get("/api/agent-connection")
+def get_agent_connection():
+    return agent_service.connection_status()
 
 
 @app.post("/api/agent-investigations/{investigation_id}/inputs", status_code=202)
@@ -743,6 +756,13 @@ def cancel_execution_job(job_id: str):
         ci_pipeline_service.request_cancel(domain_payload.get("pipeline_id", ""))
     elif job["kind"] == "load_test_run":
         load_testing_service.request_cancel(domain_payload.get("run_id", ""))
+    elif job["kind"] == "test_design_generation" and job.get("cancel_requested"):
+        test_design_orchestrator.cancel(domain_payload.get("design_job_id", ""))
+    elif job["kind"] in {"agent_generation", "agent_execution"} and job.get("cancel_requested"):
+        task_id = domain_payload.get("task_id", "")
+        task = agent_orchestrator.get_task_response(task_id)
+        if task and task.task.result.get("pending_operation", {}).get("operation_id") == domain_payload.get("operation_id"):
+            agent_orchestrator.cancel_task(task_id)
     return execution_queue.get(job_id)
 
 
@@ -1410,10 +1430,12 @@ def generate_agent_testspec_async(payload: AgentTaskRequest):
     return agent_orchestrator.start_testspec_generation(request)
 
 
-@app.post("/api/agent/tasks/{task_id}/approve-testspec")
+@app.post("/api/agent/tasks/{task_id}/approve-testspec", status_code=202)
 def approve_agent_testspec(task_id: str, payload: TestSpecReviewRequest):
     try:
-        response = agent_orchestrator.approve_testspec(task_id, payload.testspec, payload.review_comments)
+        response = agent_orchestrator.generation_jobs.submit(task_id, "approve_testspec", {
+            "edited_testspec": payload.testspec, "review_comments": payload.review_comments, "llm_config": payload.llm,
+        })
     except Exception as exc:
         raise HTTPException(status_code=409, detail=f"确认测试规格失败：{exc}")
     if response is None:
@@ -1421,10 +1443,12 @@ def approve_agent_testspec(task_id: str, payload: TestSpecReviewRequest):
     return response
 
 
-@app.post("/api/agent/tasks/{task_id}/regenerate-testspec")
+@app.post("/api/agent/tasks/{task_id}/regenerate-testspec", status_code=202)
 def regenerate_agent_testspec(task_id: str, payload: AgentRegenerateRequest):
     try:
-        response = agent_orchestrator.regenerate_testspec(task_id, payload.user_feedback, payload.testspec, payload.llm)
+        response = agent_orchestrator.generation_jobs.submit(task_id, "regenerate_testspec", {
+            "user_feedback": payload.user_feedback, "edited_testspec": payload.testspec, "llm_config": payload.llm,
+        })
     except Exception as exc:
         raise HTTPException(status_code=409, detail=f"重新生成测试规格失败：{exc}")
     if response is None:
@@ -1432,10 +1456,12 @@ def regenerate_agent_testspec(task_id: str, payload: AgentRegenerateRequest):
     return response
 
 
-@app.post("/api/agent/tasks/{task_id}/regenerate-patch")
+@app.post("/api/agent/tasks/{task_id}/regenerate-patch", status_code=202)
 def regenerate_agent_patch(task_id: str, payload: AgentRegenerateRequest):
     try:
-        response = agent_orchestrator.regenerate_patch(task_id, payload.user_feedback, payload.llm)
+        response = agent_orchestrator.generation_jobs.submit(task_id, "regenerate_patch", {
+            "user_feedback": payload.user_feedback, "llm_config": payload.llm,
+        })
     except Exception as exc:
         raise HTTPException(status_code=409, detail=f"重新生成代码补丁失败：{exc}")
     if response is None:
@@ -1443,15 +1469,13 @@ def regenerate_agent_patch(task_id: str, payload: AgentRegenerateRequest):
     return response
 
 
-@app.post("/api/agent/tasks/{task_id}/approve-patch")
+@app.post("/api/agent/tasks/{task_id}/approve-patch", status_code=202)
 def approve_agent_patch(task_id: str, payload: PatchApprovalRequest):
     try:
-        response = agent_orchestrator.approve_patch(
-            task_id,
-            execute_build=payload.execute_build,
-            execute_test=payload.execute_test,
-            review_comments=payload.review_comments,
-        )
+        response = agent_orchestrator.generation_jobs.submit(task_id, "approve_patch", {
+            "execute_build": payload.execute_build, "execute_test": payload.execute_test,
+            "review_comments": payload.review_comments, "llm_config": payload.llm,
+        })
     except Exception as exc:
         raise HTTPException(status_code=409, detail=f"确认代码补丁失败：{exc}")
     if response is None:

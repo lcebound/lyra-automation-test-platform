@@ -34,6 +34,7 @@ class PlatformClient:
             base_url=self.base_url,
             timeout=timeout,
             transport=transport,
+            trust_env=False,
             headers={
                 "Accept": "application/json",
                 **({"Authorization": f"Bearer {self.token}"} if self.token else {}),

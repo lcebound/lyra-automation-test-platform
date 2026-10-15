@@ -129,6 +129,8 @@ class RemoteLoadNodeAgent:
                 interval = definition.safety.sample_interval_seconds
                 windows = max(1, math.ceil(phase.duration_seconds / interval))
                 start_users = phase.start_users or 0
+                previous_sample_at = time.monotonic()
+                previous_sample_wall_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                 for index in range(windows):
                     fraction = (index + 1) / windows
                     desired = round(start_users + (phase.target_users - start_users) * fraction)
@@ -136,6 +138,8 @@ class RemoteLoadNodeAgent:
                     window_seconds = min(interval, phase.duration_seconds - index * interval)
                     self.sample_sleep(window_seconds)
                     sample = runtime.sample(desired)
+                    sampled_at = time.monotonic()
+                    observed_duration = max(window_seconds, sampled_at - previous_sample_at)
                     self.heartbeat("busy", sample.active_users)
                     histogram = LatencyHistogram()
                     for value in sample.latencies_ms:
@@ -147,8 +151,8 @@ class RemoteLoadNodeAgent:
                             "assignment_token": token,
                             "sequence_number": sequence,
                             "phase_name": phase.name,
-                            "window_started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                            "window_seconds": window_seconds,
+                            "window_started_at": previous_sample_wall_at,
+                            "window_seconds": observed_duration,
                             "target_users": sample.target_users,
                             "active_users": sample.active_users,
                             "started_users": sample.started_users,
@@ -159,6 +163,8 @@ class RemoteLoadNodeAgent:
                             "node_metrics": sample.node_metrics,
                         },
                     )
+                    previous_sample_at = sampled_at
+                    previous_sample_wall_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                     sequence += 1
             runtime.stop_all()
             runtime = None

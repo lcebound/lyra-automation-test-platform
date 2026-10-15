@@ -3,12 +3,16 @@ from __future__ import annotations
 import re
 from collections import Counter, defaultdict
 from typing import Iterable
+from app.services.test_design.capability_catalog import CAPABILITIES
+from app.services.test_design.observation_contracts import observation_errors
 
 from app.services.test_design.schemas import (
     BlockRange,
+    DerivedOracle,
     GameTestCase,
     IntegrationLogicalUnit,
     LogicalUnit,
+    OrderedAction,
     RequirementBlock,
     UnitPlan,
     ValidationReport,
@@ -19,7 +23,6 @@ WEAK_ASSERTIONS = re.compile(
     r"^(验证|检查|确认)?\s*(功能|系统|结果|行为|状态)?\s*(正常|正确|符合预期|无异常)\s*[。.!！]?$",
     re.IGNORECASE,
 )
-
 
 def validate_block_ranges(ranges: list[BlockRange], line_count: int) -> ValidationReport:
     errors: list[str] = []
@@ -109,8 +112,6 @@ def validate_unit_plan(plan: UnitPlan, blocks: list[RequirementBlock]) -> Valida
                 errors.append(f"{unit.unit_id} 将 {block_id} 作为 primary，但总账角色不是 primary。")
         for block_id in unit.support_block_ids:
             referenced_support.add(block_id)
-            if plan.block_roles.get(block_id) == "primary":
-                errors.append(f"{unit.unit_id} 将 primary BLOCK {block_id} 错用为 support。")
 
     for block_id, role in plan.block_roles.items():
         owners = primary_owners.get(block_id, [])
@@ -169,6 +170,11 @@ def validate_cases(
     cases: list[GameTestCase],
     unit: LogicalUnit | IntegrationLogicalUnit,
     blocks: list[RequirementBlock],
+    implementation_ids: set[str] | None = None,
+    required_forbidden: list[str] | None = None,
+    allowed_forbidden: list[str] | None = None,
+    ordered_actions: list[OrderedAction] | None = None,
+    derived_oracles: list[DerivedOracle] | None = None,
 ) -> ValidationReport:
     errors: list[str] = []
     warnings: list[str] = []
@@ -177,6 +183,8 @@ def validate_cases(
         allowed_refs = set(unit.primary_block_ids) | set(unit.support_block_ids)
     else:
         allowed_refs = set(unit.evidence_block_ids) | set(unit.support_block_ids)
+    allowed_implementation = implementation_ids or set()
+    owner_ids = set(unit.primary_block_ids if isinstance(unit, LogicalUnit) else unit.evidence_block_ids)
     case_ids = [case.case_id for case in cases]
     duplicates = sorted(value for value, count in Counter(case_ids).items() if count > 1)
     if duplicates:
@@ -184,6 +192,7 @@ def validate_cases(
 
     for case in cases:
         prefix = case.case_id
+        errors.extend(observation_errors(case))
         if case.source_unit_id != unit.unit_id:
             errors.append(f"{prefix} 的 source_unit_id 与当前 Unit 不一致。")
         refs = {ref.block_id for ref in case.requirement_refs}
@@ -193,9 +202,63 @@ def validate_cases(
             errors.append(f"{prefix} 引用了不存在的 BLOCK：{'、'.join(sorted(unknown))}")
         if outside:
             errors.append(f"{prefix} 引用了当前 Unit 上下文之外的 BLOCK：{'、'.join(sorted(outside))}")
+        for constraint in required_forbidden or []:
+            if constraint not in case.forbidden_behaviors:
+                errors.append(f"{prefix} 丢失需求禁止项：{constraint}")
+        if allowed_forbidden is not None:
+            invented = set(case.forbidden_behaviors) - set(allowed_forbidden)
+            if invented:
+                errors.append(f"{prefix} 添加了需求未声明的禁止项：{'、'.join(sorted(invented))}")
+        if case.automation.eligibility == "eligible" and case.automation.recommended_runner == "manual":
+            errors.append(f"{prefix} 声称 eligible，但 recommended_runner 为 manual。")
+        if case.automation.eligibility == "manual" and case.automation.recommended_runner != "manual":
+            errors.append(f"{prefix} 声称 manual，但推荐了自动化 Runner。")
+        unknown_capabilities = set(case.automation.required_capabilities) - set(CAPABILITIES)
+        if unknown_capabilities:
+            errors.append(f"{prefix} required_capabilities 必须使用能力目录 ID：{'、'.join(sorted(unknown_capabilities))}；真实能力缺口应放入 missing_capabilities。")
+        for ref in case.requirement_refs:
+            block = next((item for item in blocks if item.block_id == ref.block_id), None)
+            if block is not None:
+                unknown_facts = set(ref.fact_ids) - set(block.fact_ids)
+                if unknown_facts:
+                    errors.append(f"{prefix}/{ref.block_id} 的 fact_ids 不存在：{'、'.join(sorted(unknown_facts))}")
+        for precondition in case.preconditions:
+            _validate_evidence_refs(errors, f"{prefix}/{precondition.id}", precondition.evidence_refs, allowed_refs)
+            _validate_implementation_refs(errors, f"{prefix}/{precondition.id}", precondition.implementation_refs, allowed_implementation)
         step_ids = [step.step_id for step in case.steps]
         if len(step_ids) != len(set(step_ids)):
             errors.append(f"{prefix} 的 step_id 重复。")
+        required_actions = [
+            action for action in ordered_actions or []
+            if any(
+                block.block_id in owner_ids and block.block_id in refs
+                and block.start_line <= action.source_line <= block.end_line
+                for block in blocks
+            )
+        ]
+        action_positions: dict[int, int] = {}
+        required_orders = {action.order for action in required_actions}
+        for position, step in enumerate(case.steps):
+            if step.source_action_order is None:
+                continue
+            order = step.source_action_order
+            if order not in required_orders:
+                errors.append(f"{prefix}/{step.step_id} 的 source_action_order={order} 不属于本用例需求动作。")
+            if order in action_positions:
+                errors.append(f"{prefix} 的 source_action_order={order} 被多个步骤重复使用。")
+            action_positions[order] = position
+        for action in required_actions:
+            position = action_positions.get(action.order)
+            if position is None:
+                errors.append(f"{prefix} 丢失有序动作 {action.order}：{action.text}")
+            elif case.steps[position].repeat != action.repeat:
+                errors.append(
+                    f"{prefix}/{case.steps[position].step_id} 的 repeat 应为 {action.repeat}"
+                    f"（有序动作 {action.order}：{action.text}）。"
+                )
+        present_orders = [action.order for action in required_actions if action.order in action_positions]
+        if any(action_positions[left] >= action_positions[right] for left, right in zip(present_orders, present_orders[1:])):
+            errors.append(f"{prefix} 的有序动作步骤顺序与需求不一致。")
         expected_count = 0
         for step in case.steps:
             expected_count += len(step.expected)
@@ -204,17 +267,20 @@ def validate_cases(
                     errors.append(f"{prefix}/{step.step_id} 包含空洞预期：{expected}")
             if step.expected and not step.evidence_refs:
                 errors.append(f"{prefix}/{step.step_id} 有预期结果但没有 evidence_refs。")
-            bad_refs = set(step.evidence_refs) - allowed_refs
-            if bad_refs:
-                errors.append(f"{prefix}/{step.step_id} 的 evidence_refs 越界：{'、'.join(sorted(bad_refs))}")
+            _validate_evidence_refs(errors, f"{prefix}/{step.step_id}", step.evidence_refs, allowed_refs)
+            _validate_implementation_refs(errors, f"{prefix}/{step.step_id}", step.implementation_refs, allowed_implementation)
         oracle_ids = [oracle.oracle_id for oracle in case.oracles]
         if len(oracle_ids) != len(set(oracle_ids)):
             errors.append(f"{prefix} 的 oracle_id 重复。")
         for oracle in case.oracles:
             if oracle.checkpoint_after not in step_ids:
                 errors.append(f"{prefix}/{oracle.oracle_id} 的 checkpoint_after 不存在。")
+            if oracle.operator.endswith("_baseline") and oracle.expected in (None, ""):
+                errors.append(f"{prefix}/{oracle.oracle_id} 缺少动作前基线引用。")
             if not oracle.evidence_refs:
                 errors.append(f"{prefix}/{oracle.oracle_id} 没有需求证据。")
+            _validate_evidence_refs(errors, f"{prefix}/{oracle.oracle_id}", oracle.evidence_refs, allowed_refs)
+            _validate_implementation_refs(errors, f"{prefix}/{oracle.oracle_id}", oracle.implementation_refs, allowed_implementation)
         if expected_count == 0 and not case.oracles:
             errors.append(f"{prefix} 没有可判断的预期结果或 oracle。")
         if case.case_type == "network":
@@ -232,12 +298,47 @@ def validate_cases(
             if len(case.steps) < 2 or len([step for step in case.steps if step.expected]) < 2:
                 errors.append(f"{prefix} 来源于 ILU，必须同时验证中间状态和最终闭环。")
 
+    for derived in derived_oracles or []:
+        source_owner_ids = {
+            block.block_id for block in blocks
+            if block.block_id in owner_ids
+            and any(block.start_line <= line <= block.end_line for line in derived.source_lines)
+        }
+        if not source_owner_ids:
+            continue
+        matched_case = next((case for case in cases if any(
+            oracle.operator == derived.operator
+            and bool(set(oracle.evidence_refs) & source_owner_ids)
+            and (derived.subject in oracle.subject or oracle.subject in derived.subject)
+            and (
+                derived.operator.endswith("_baseline")
+                or str(oracle.expected).strip() == str(derived.expected).strip()
+            )
+            for oracle in case.oracles
+        )), None)
+        if matched_case is None:
+            errors.append(f"需求结果 {derived.oracle_id} 未被用例 oracle 覆盖：{derived.subject} {derived.operator} {derived.expected}")
+        elif derived.condition and not any(derived.condition in item.text for item in matched_case.preconditions):
+            errors.append(f"{matched_case.case_id} 的 oracle {derived.oracle_id} 缺少条件前置：{derived.condition}")
+
     return ValidationReport(
         valid=not errors,
         errors=_unique(errors),
         warnings=_unique(warnings),
         metrics={"case_count": len(cases), "oracle_count": sum(len(case.oracles) for case in cases)},
     )
+
+
+def _validate_evidence_refs(errors: list[str], location: str, refs: list[str], allowed: set[str]) -> None:
+    unknown = set(refs) - allowed
+    if unknown:
+        errors.append(f"{location} 的 evidence_refs 越界：{'、'.join(sorted(unknown))}")
+
+
+def _validate_implementation_refs(errors: list[str], location: str, refs: list[str], allowed: set[str]) -> None:
+    unknown = set(refs) - allowed
+    if unknown:
+        errors.append(f"{location} 的 implementation_refs 无来源：{'、'.join(sorted(unknown))}")
 
 
 def build_coverage(cases: Iterable[GameTestCase], blocks: list[RequirementBlock], plan: UnitPlan) -> dict:

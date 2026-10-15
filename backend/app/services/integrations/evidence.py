@@ -210,25 +210,36 @@ class IntegrationEvidenceService:
     @staticmethod
     def _emit_evidence_updated(conn, mapping: dict[str, Any], artifacts: list[dict[str, Any]], now: str) -> None:
         detail = conn.execute(
-            "SELECT investigation_id, root_event_id, causation_id FROM integration_runs "
+            "SELECT investigation_id, root_event_id, causation_id, investigation_depth FROM integration_runs "
             "WHERE external_run_id = ?",
+            (mapping["external_run_id"],),
+        ).fetchone()
+        if detail is None or not detail["investigation_id"]:
+            # A platform-origin run has no Agent investigation to signal yet.
+            return
+        snapshot = conn.execute(
+            "SELECT MAX(revision) AS revision FROM integration_result_snapshots WHERE external_run_id = ?",
             (mapping["external_run_id"],),
         ).fetchone()
         event_id = f"evt-{uuid.uuid4()}"
         event = {
             "schema_version": "1.0", "event_id": event_id,
             "event_type": "game_test.evidence.updated", "source": platform_id(),
+            "tenant_id": os.getenv("AGENT_TENANT_ID", "default").strip() or "default",
             "project_id": mapping["project_id"], "occurred_at": now, "published_at": now,
             "correlation_id": mapping["external_run_id"],
             "causation_id": detail["causation_id"] if detail else None,
             "root_event_id": (detail["root_event_id"] if detail else None) or event_id,
             "investigation_id": detail["investigation_id"] if detail else None,
+            "origin": "agent", "investigation_depth": int(detail["investigation_depth"] or 1),
             "data": {
                 "run_ref": {
                     "provider_id": platform_id(), "project_id": mapping["project_id"],
                     "run_id": mapping["external_run_id"],
                 },
-                "artifacts": artifacts,
+                "result_revision": int(snapshot["revision"] or 1),
+                "evidence_refs": [artifact["artifact_id"] for artifact in artifacts],
+                "evidence_pending": False,
             },
         }
         encoded = canonical_json(event)
@@ -286,9 +297,10 @@ class IntegrationEvidenceService:
             row = conn.execute(
                 """
                 SELECT external_run_id, project_id, native_kind, native_id FROM integration_runs
-                WHERE external_run_id = ? AND service_principal = ? AND project_id = ?
+                WHERE external_run_id = ? AND project_id = ?
+                  AND service_principal IN (?, 'platform-system')
                 """,
-                (external_run_id, principal.principal_id, project_id),
+                (external_run_id, project_id, principal.principal_id),
             ).fetchone()
         if row is None:
             raise IntegrationError("NOT_FOUND", "Run not found", status_code=404)

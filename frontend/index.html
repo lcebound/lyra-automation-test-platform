@@ -6,7 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#101828" />
     <title>Lyra TestOps · Unreal 自动化测试平台</title>
-    <link rel="stylesheet" href="./styles.css?v=20260909-load-bot-v1" />
+    <link rel="stylesheet" href="./styles.css?v=20261012-load-workspace" />
   </head>
   <body>
     <div class="app-shell">
@@ -23,8 +23,7 @@
           <button class="nav-item" type="button" data-view-target="load-testing"><span class="nav-icon">⇈</span><span>服务器压测</span></button>
           <button class="nav-item" type="button" data-view-target="chaos"><span class="nav-icon">⚡</span><span>混沌测试</span></button>
           <button class="nav-item" type="button" data-view-target="recorder"><span class="nav-icon">●</span><span>操作录制</span></button>
-          <button class="nav-item" type="button" data-view-target="test-design"><span class="nav-icon">◇</span><span>测试设计</span></button>
-          <button class="nav-item" type="button" data-view-target="agent"><span class="nav-icon">✦</span><span>快速生成</span></button>
+          <button class="nav-item" type="button" data-view-target="test-generation"><span class="nav-icon">✦</span><span>测试用例生成</span></button>
           <button class="nav-item" type="button" data-view-target="investigations"><span class="nav-icon">◎</span><span>Agent 调查</span></button>
           <p class="nav-group-label">工程与质量</p>
           <button class="nav-item" type="button" data-view-target="ci"><span class="nav-icon">↗</span><span>持续集成</span></button>
@@ -34,7 +33,10 @@
         </nav>
 
         <div class="sidebar-footer">
-          <div class="backend-state"><span class="health-dot"></span><div><small>后端服务</small><strong>127.0.0.1:8000</strong></div></div>
+          <div class="service-connections">
+            <div id="backendConnectionState" class="backend-state service-connection-state" data-status="checking" role="status" aria-live="polite" aria-atomic="true"><span class="health-dot" aria-hidden="true"></span><div><small>后端</small><strong id="backendConnectionLabel">检查中</strong></div></div>
+            <div id="agentConnectionState" class="backend-state service-connection-state" data-status="checking" role="status" aria-live="polite" aria-atomic="true"><span class="health-dot" aria-hidden="true"></span><div><small>测试 Agent</small><strong id="agentConnectionLabel">检查中</strong></div></div>
+          </div>
           <button id="refreshBtn" class="refresh-button" type="button">刷新全部数据</button>
         </div>
       </aside>
@@ -64,12 +66,6 @@
             <div class="project-item"><span>APK 状态</span><strong id="projectApk">检测中</strong></div>
           </section>
 
-          <section class="capability-flow" aria-label="平台工作流">
-            <article><b>01</b><div><strong>准备用例</strong><span>CQTest、AI 生成或操作录制</span></div></article>
-            <i>→</i><article><b>02</b><div><strong>选择目标</strong><span>Android、Windows Client / Server</span></div></article>
-            <i>→</i><article><b>03</b><div><strong>执行与采集</strong><span>Gauntlet、CSV Profiler、Insights</span></div></article>
-            <i>→</i><article><b>04</b><div><strong>判定与归档</strong><span>报告、Trace、基线和失败证据</span></div></article>
-          </section>
 
           <section class="content-grid dashboard-grid">
             <section class="panel device-panel">
@@ -95,7 +91,6 @@
         </section>
 
         <section class="view" data-view="cases">
-          <section class="page-intro-card"><div><span class="intro-index">01</span><div><strong>选择用例</strong><small>按类型、平台和状态筛选</small></div></div><i>→</i><div><span class="intro-index">02</span><div><strong>配置执行</strong><small>选择性能采集和安装策略</small></div></div><i>→</i><div><span class="intro-index">03</span><div><strong>前往监控</strong><small>查看完整结果、Trace 和性能图</small></div></div></section>
           <section class="panel run-batch-panel">
             <div class="panel-head"><div><p class="section-kicker">RUN CONFIG</p><h2>编排跑测任务</h2><p>从下方现有用例中选择 Case；地图、出生逻辑和 RunFilter 保持用例原配置。</p></div><span id="runBatchSelectedCount" class="count-pill">0</span></div>
             <div class="run-batch-layout">
@@ -185,7 +180,6 @@
         </section>
 
         <section class="view" data-view="recorder">
-          <section class="page-intro-card"><div><span class="intro-index">01</span><div><strong>启动双端</strong><small>Windows Server + Client</small></div></div><i>→</i><div><span class="intro-index">02</span><div><strong>录制操作</strong><small>移动、视角、按键与检查点</small></div></div><i>→</i><div><span class="intro-index">03</span><div><strong>跨端回放</strong><small>Windows 与 Android 共用动作 IR</small></div></div></section>
           <section class="panel recorder-panel">
             <div class="panel-head"><div><p class="section-kicker">RECORDER</p><h2>录制测试用例</h2><p>把一次真实游戏操作保存为可编辑、可验证、可跨端回放的用例。</p></div><span id="recordingState" class="soft-label">未开始</span></div>
             <div class="recorder-layout">
@@ -212,12 +206,13 @@
           </section>
         </section>
 
-      <section class="view" data-view="test-design">
-        <section class="page-intro-card"><div><span class="intro-index">01</span><div><strong>拆分需求</strong><small>事实确认与连续 BLOCK</small></div></div><i>→</i><div><span class="intro-index">02</span><div><strong>设计用例</strong><small>LU / ILU 与独立审查</small></div></div><i>→</i><div><span class="intro-index">03</span><div><strong>落地自动化</strong><small>TestSpec、构建、发现和运行</small></div></div></section>
-        <section class="panel test-design-panel">
-          <div class="panel-head"><div><p class="section-kicker">TRACEABLE TEST DESIGN</p><h2>Agent 测试用例设计</h2><p>从完整需求生成可追溯测试用例；人工批准后才进入 Lyra CQTest 实现链路。</p></div><span class="soft-label">BLOCK · LU · ILU · GameTestCase</span></div>
+      <section class="view" data-view="test-generation">
+        <div class="generation-stages" role="tablist" aria-label="用例生成阶段"><button type="button" class="primary-button" role="tab" aria-selected="true" data-generation-stage="design" aria-controls="generationDesignStage">1 · 生成与评审用例</button><button type="button" class="secondary-button" role="tab" aria-selected="false" data-generation-stage="automation" aria-controls="generationAutomationStage">2 · 自动化实现与验证</button></div>
+        <section id="generationDesignStage" class="panel test-design-panel" role="tabpanel">
+          <div class="panel-head"><div><p class="section-kicker">TEST CASE GENERATION</p><h2>测试用例生成</h2><p>描述需求，生成可追溯用例；批准后在同一工作台生成代码并验证。</p></div><label class="generation-history"><span>生成历史</span><select id="generationJobSelect"><option value="">新建需求</option></select></label></div>
           <div class="test-design-layout">
             <form id="testDesignForm" class="form-grid surface-form test-design-form">
+              <fieldset class="generation-strategy field-wide"><legend>需求输入</legend><label><input type="radio" name="generation_input_mode" value="quick" checked /><span><strong>快捷需求</strong><small>描述一个测试目标，简单需求自动精简拆分</small></span></label><label><input type="radio" name="generation_input_mode" value="full" /><span><strong>完整需求</strong><small>输入多条规则，分析覆盖范围与跨流程用例</small></span></label></fieldset>
               <label class="field-wide"><span>需求标题</span><input id="testDesignTitleInput" name="title" value="Lyra 武器拾取、装备与开火规则" required /></label>
               <label class="field-wide"><span>完整需求</span><textarea id="testDesignContentInput" name="content" rows="12" required>玩家可以拾取场景中的武器。
 拾取成功后，该武器进入玩家背包并成为当前装备。
@@ -226,39 +221,26 @@
               <label><span>目标平台</span><select id="testDesignPlatformInput"><option value="windows,android">Android + Windows</option><option value="windows">Windows</option><option value="android">Android</option></select></label>
               <fieldset class="generation-strategy field-wide"><legend>生成策略</legend><label><input type="radio" name="test_design_strategy" value="single" checked /><span><strong>标准模式</strong><small>多阶段、逐 Unit 生成，成本更低</small></span></label><label><input type="radio" name="test_design_strategy" value="multi_agent" /><span><strong>多 Agent 协同</strong><small>按 Unit 并发调用专业 Writer，质量门禁不变</small></span></label></fieldset>
               <label><span>最大并发</span><input id="testDesignConcurrencyInput" type="number" min="1" max="8" value="3" /></label>
+              <label><span>模型 token 预算</span><input id="testDesignTokenBudgetInput" type="number" min="1000" max="2000000" step="1000" value="200000" /></label>
+              <label><span>最长运行秒数</span><input id="testDesignDurationInput" type="number" min="30" max="86400" step="30" value="3600" /></label>
               <label class="switch-row"><input id="testDesignReviewerInput" type="checkbox" checked /><span>启用独立 Reviewer</span></label>
-              <details class="field-wide test-design-llm"><summary>模型配置</summary><div class="form-grid"><label><span>供应商</span><select id="testDesignProviderInput"><option value="qwen">Qwen / 通义千问</option><option value="deepseek">DeepSeek</option><option value="openai">OpenAI</option><option value="compatible">自定义兼容接口</option></select></label><label><span>模型</span><input id="testDesignModelInput" value="qwen-plus" /></label><label><span>Base URL</span><input id="testDesignBaseUrlInput" value="https://dashscope.aliyuncs.com/compatible-mode/v1" /></label><label><span>API Key</span><input id="testDesignApiKeyInput" type="password" autocomplete="off" placeholder="只保存在页面和后端进程内存" /></label></div></details>
-              <div class="button-row field-wide"><button id="testDesignGenerateBtn" type="submit" class="primary-button">生成测试设计</button></div>
+              <details class="field-wide test-design-llm"><summary>模型配置</summary><div class="form-grid"><label><span>供应商</span><select id="testDesignProviderInput"><option value="qwen">Qwen / 通义千问</option><option value="deepseek">DeepSeek</option><option value="zhipu">智谱 GLM</option><option value="moonshot">Moonshot / Kimi</option><option value="doubao">火山方舟 / 豆包</option><option value="baichuan">百川</option><option value="hunyuan">腾讯混元</option><option value="openai">OpenAI</option><option value="compatible">自定义兼容接口</option></select></label><label><span>模型</span><input id="testDesignModelInput" value="qwen-plus" /></label><label><span>Base URL</span><input id="testDesignBaseUrlInput" value="https://dashscope.aliyuncs.com/compatible-mode/v1" /></label><label><span>API Key</span><input id="testDesignApiKeyInput" type="password" autocomplete="off" placeholder="只保存在页面和后端进程内存" /></label><label><span>Qwen 模型思考</span><select id="testDesignThinkingInput"><option value="">使用模型默认设置</option><option value="false">关闭思考</option><option value="true">开启思考</option></select></label><small class="field-wide">专属域名请选择“自定义兼容接口”，并由运维将精确主机名加入 LYRA_LLM_ALLOWED_HOSTS。生成前会检测连接。</small></div></details>
+              <p class="step field-wide" id="generationModelHint">模型配置供用例生成与自动化实现共用；API Key 仅保存在内存。</p>
+              <div class="button-row field-wide"><button id="testDesignGenerateBtn" type="submit" class="primary-button">生成测试用例</button></div>
               <p class="step field-wide">多 Agent 会增加调用次数、耗时和成本；它与标准模式使用完全相同的 BLOCK/LU/ILU Schema 和质量门禁。</p>
             </form>
             <section class="test-design-workspace">
-              <div class="subsection-head"><strong>设计任务</strong><span id="testDesignJobStatus">尚未创建</span></div>
+              <div class="subsection-head"><strong>生成任务</strong><span id="testDesignJobStatus">尚未创建</span></div>
               <div id="testDesignProgress" class="test-design-progress"><div class="empty-state"><strong>等待完整需求</strong><span>提交后可查看 BLOCK、LU/ILU、覆盖矩阵和测试用例。</span></div></div>
               <div id="testDesignConfirmations"></div>
               <div id="testDesignResults"></div>
             </section>
           </div>
         </section>
-      </section>
-
-      <section class="view" data-view="agent">
-          <section class="page-intro-card"><div><span class="intro-index">01</span><div><strong>描述测试目标</strong><small>自然语言需求</small></div></div><i>→</i><div><span class="intro-index">02</span><div><strong>人工审核规格</strong><small>步骤、断言和平台</small></div></div><i>→</i><div><span class="intro-index">03</span><div><strong>审核代码补丁</strong><small>确认后才写入用例库</small></div></div></section>
-          <section class="panel agent-panel">
-            <div class="panel-head"><div><p class="section-kicker">HUMAN-IN-THE-LOOP</p><h2>AI 测试用例生成</h2><p>先生成可审查的测试规格，再生成受路径保护的 CQTest 补丁。</p></div><span class="soft-label">TestSpec · CQTest · PatchGuard</span></div>
+          <section id="generationAutomationStage" class="panel agent-panel generation-automation" role="tabpanel" hidden>
+            <div class="panel-head"><div><p class="section-kicker">IMPLEMENTATION &amp; VERIFICATION</p><h2>自动化实现与验证</h2><p>基于已批准用例生成代码；分别查看静态校验、编译、发现和实际执行结果。</p></div><label class="generation-history"><span>自动化任务</span><select id="generationTaskSelect"><option value="">选择任务</option></select></label></div>
             <div class="agent-layout">
-              <form id="agentForm" class="form-grid surface-form">
-                <label class="field-wide"><span>测试目标</span><textarea id="agentMessageInput" name="message" rows="6">生成一个 Lyra 武器开火造成伤害的 CQTest</textarea></label>
-                <label><span>目标平台</span><select id="agentPlatformInput" name="target_platforms"><option value="android,windows">Android + Windows</option><option value="android">Android</option><option value="windows">Windows</option></select></label>
-                <section class="agent-config-panel field-wide" id="agentConfigPanel" hidden>
-                  <label><span>API Key</span><input id="agentApiKeyInput" name="api_key" type="password" autocomplete="off" placeholder="仅保存在页面内存" /></label>
-                  <label><span>供应商</span><select id="agentProviderInput" name="provider"><option value="qwen" selected>Qwen / 通义千问</option><option value="deepseek">DeepSeek</option><option value="zhipu">智谱 GLM</option><option value="moonshot">Moonshot / Kimi</option><option value="doubao">火山方舟 / 豆包</option><option value="baichuan">百川</option><option value="hunyuan">腾讯混元</option><option value="openai">OpenAI</option><option value="compatible">自定义 OpenAI 兼容接口</option></select></label>
-                  <label><span>模型</span><input id="agentModelInput" name="model" value="qwen-plus" list="agentModelOptions" /><datalist id="agentModelOptions"><option value="qwen-plus"></option><option value="qwen-max"></option><option value="qwen-coder-plus"></option><option value="deepseek-v4-pro"></option><option value="deepseek-v4-flash"></option><option value="glm-4-plus"></option><option value="kimi-k2-0711-preview"></option><option value="doubao-seed-1-6"></option><option value="Baichuan4-Turbo"></option><option value="hunyuan-turbos-latest"></option><option value="gpt-5"></option></datalist></label>
-                  <label><span>Base URL</span><input id="agentBaseUrlInput" name="base_url" placeholder="https://.../v1" /></label>
-                  <p id="agentConfigStatus" class="step field-wide">Key 不会写入本地存储，刷新后需要重新输入。</p>
-                </section>
-                <div class="button-row field-wide"><button id="agentConfigBtn" type="button" class="secondary-button">模型与密钥</button><button id="agentGenerateBtn" type="submit" class="primary-button">生成测试规格</button></div>
-              </form>
-              <div class="agent-results"><div id="agentTaskDetail" class="agent-task-detail"><div class="empty-state"><strong>等待生成任务</strong><span>提交测试目标后，规格审核会显示在这里。</span></div></div><div class="subsection-head"><strong>已确认草稿</strong><span>可晋升到测试用例库</span></div><div id="agentDraftList" class="agent-draft-list"></div></div>
+              <div class="agent-results"><div id="generationTaskSummary"></div><div id="agentTaskDetail" class="agent-task-detail"><div class="empty-state"><strong>等待已批准的用例</strong><span>在生成与评审阶段批准用例，再选择“生成自动化实现”。历史任务也可从上方继续。</span></div></div><div class="subsection-head"><strong>自动化草稿</strong><span>真实执行通过后可入库</span></div><div id="agentDraftList" class="agent-draft-list"></div></div>
             </div>
           </section>
         </section>
@@ -280,29 +262,19 @@
         </section>
 
         <section class="view chaos-view" data-view="chaos">
-          <section class="page-intro-card"><div><span class="intro-index">01</span><div><strong>生成或编辑用例</strong><small>选择客户端拓扑和网络场景</small></div></div><i>→</i><div><span class="intro-index">02</span><div><strong>预览确定性计划</strong><small>检查角色、链路、时间窗和断言</small></div></div><i>→</i><div><span class="intro-index">03</span><div><strong>执行并恢复</strong><small>查看注入凭据与业务断言</small></div></div></section>
-          <section class="panel chaos-library-panel">
-            <div class="panel-head"><div><p class="section-kicker">EXPERIMENT LIBRARY</p><h2>混沌实验库</h2><p>保存当前用例、追加不可变版本，或从历史版本复制和复跑。</p></div><span id="chaosExperimentCount" class="count-pill">0</span></div>
-            <div class="chaos-library-toolbar">
-              <label><span>实验名称</span><input id="chaosExperimentName" maxlength="512" placeholder="例如：Android 战斗丢包恢复" /></label>
-              <label><span>负责人</span><input id="chaosExperimentOwner" maxlength="255" placeholder="团队或负责人" /></label>
-              <label><span>标签</span><input id="chaosExperimentTags" placeholder="冒烟, Android, 战斗" /></label>
-              <div class="button-row"><button id="chaosSaveExperimentBtn" type="button" class="secondary-button">保存为新实验</button><button id="chaosSaveExperimentVersionBtn" type="button" class="secondary-button" disabled>保存新版本</button><button id="chaosRunCampaignBtn" type="button" class="secondary-button">基线 + 重复回归</button></div>
-            </div>
-            <div id="chaosExperimentList" class="chaos-experiment-list"><div class="empty-state"><strong>还没有保存的实验</strong><span>先生成用例，再保存到实验库。</span></div></div>
-          </section>
           <section class="chaos-layout">
             <section class="panel chaos-builder-panel">
-              <div class="panel-head"><div><p class="section-kicker">CASE BUILDER</p><h2>客户端—服务端混沌用例</h2><p>从录制动作中选择注入时刻，再组合一个同时发生的故障窗口。</p></div><span class="soft-label">Fault Window</span></div>
+              <div class="panel-head"><div><p class="section-kicker">EXPERIMENT SETUP</p><h2>配置混沌实验</h2><p>选择游戏流程，在指定动作处注入故障，观察业务恢复。</p></div><span class="soft-label">并行故障窗口</span></div>
               <form id="chaosGeneratorForm" class="chaos-generator-form">
                 <section class="chaos-form-section">
                   <header><b>1</b><div><strong>运行目标与动作来源</strong><span>选择客户端拓扑和一条已录制的真实游戏流程。</span></div></header>
                   <div class="chaos-form-grid">
                     <label><span>客户端拓扑</span><select id="chaosTopology"><option value="windows">Windows Client</option><option value="android">Android Client</option><option value="dual_client">Android + Windows</option></select></label>
                     <label><span>业务断言模板</span><select id="chaosBusinessProfile"><option value="basic">基础可用性</option><option value="movement">移动连续性</option><option value="combat">战斗连续性</option><option value="reconnect">断连恢复</option><option value="resource">资源扰动</option></select></label>
-                    <label><span>Android 设备 ID</span><input id="chaosAndroidDevice" value="android-001" /></label>
                     <label><span>随机种子</span><input id="chaosSeed" type="number" min="0" value="42" /></label>
-                    <label class="chaos-span-full"><span>录制测试用例</span><select id="chaosRecording"><option value="">不回放动作（仅状态探测）</option></select><small>地图、Bot 数量和初始位置自动继承录制环境</small></label>
+                    <label id="chaosAndroidDeviceField" class="chaos-span-full" hidden><span>Android 设备 ID</span><input id="chaosAndroidDevice" list="chaosAndroidDevices" maxlength="255" placeholder="选择在线设备或输入 adb serial" disabled /><datalist id="chaosAndroidDevices"></datalist><small>仅 Android 或双客户端实验需要此项。</small></label>
+                    <div id="chaosTopologyHint" class="chaos-topology-hint chaos-span-full" aria-live="polite"><div class="chaos-topology-route"><strong>Windows Client</strong><span aria-hidden="true">↔</span><strong>Dedicated Server</strong></div><small>使用平台配置的 Windows 客户端与专服构建，自动分配本机运行资源。</small></div>
+                    <label class="chaos-span-full"><span>录制测试用例</span><select id="chaosRecording"><option value="">不回放动作（仅状态探测）</option></select><small>网络故障需要录制回放和权威状态证据才能得出业务通过结论；无录制用例只用于诊断。</small></label>
                     <input id="chaosMap" type="hidden" value="/ShooterMaps/Maps/L_Expanse" />
                   </div>
                 </section>
@@ -317,20 +289,31 @@
                     <div id="chaosFaultChain" class="chaos-fault-chain"></div><div id="chaosFaultChainSummary" class="chaos-chain-summary"></div>
                   </div>
                 </section>
-                <div class="chaos-submit-row"><div><strong>配置完成</strong><span>可以先生成计划并执行环境检查；只有“创建并执行”会启动游戏和注入故障。</span></div><div class="button-row"><button type="submit" class="secondary-button">生成计划</button><button id="chaosPreviewBtn" type="button" class="secondary-button">验证计划</button><button id="chaosPreflightBtn" type="button" class="secondary-button">执行前检查</button><button id="chaosRunBtn" type="button" class="primary-button">创建并执行</button></div></div>
+                <div class="chaos-submit-row"><div><strong>准备运行</strong><span>先生成计划，检查环境后即可执行实验。</span></div><div class="button-row"><button type="submit" class="secondary-button">生成计划</button><button id="chaosPreflightBtn" type="button" class="secondary-button">执行前检查</button><button id="chaosRunBtn" type="button" class="primary-button">创建并执行 →</button></div></div>
                 <p id="chaosBuilderStatus" class="step" aria-live="polite">请选择录制用例并配置故障窗口。</p>
               </form>
-              <details class="chaos-json-advanced"><summary>高级：查看或编辑生成的 JSON</summary><label class="chaos-json-field"><span>用例 JSON</span><textarea id="chaosCaseJson" rows="22" spellcheck="false" placeholder="故障链生成后会自动填充；也可以粘贴已有 Chaos Case JSON"></textarea></label></details>
+              <details class="chaos-json-advanced"><summary>高级配置 · 用例 JSON</summary><label class="chaos-json-field"><span>用例 JSON</span><textarea id="chaosCaseJson" rows="22" spellcheck="false" placeholder="故障链生成后会自动填充；也可以粘贴已有 Chaos Case JSON"></textarea></label><div class="chaos-json-actions"><button id="chaosPreviewBtn" type="button" class="secondary-button compact-button">验证 JSON 计划</button></div></details>
             </section>
             <section class="chaos-results">
-              <section class="panel"><div class="panel-head"><div><p class="section-kicker">PLAN PREVIEW</p><h2>执行计划</h2><p>计划 digest 相同表示拓扑、动作、故障和断言完全一致。</p></div></div><div id="chaosPlanPreview" class="chaos-plan-preview"><div class="empty-state"><strong>等待用例</strong><span>验证后展示编译计划。</span></div></div></section>
-              <section class="panel"><div class="panel-head"><div><p class="section-kicker">CHAOS RUNS</p><h2>最近执行</h2><p>可筛选、选择对比，并导出 JUnit 供 CI 准入。</p></div><div class="chaos-run-head-actions"><select id="chaosRunStatusFilter"><option value="">全部状态</option><option value="passed">通过</option><option value="assertions_failed">业务失败</option><option value="inconclusive">无法判断</option><option value="cleanup_failed">清理失败</option><option value="interrupted">中断</option></select><button id="chaosCompareRunsBtn" type="button" class="secondary-button compact-button">对比所选</button><button id="chaosToggleRuns" type="button" class="secondary-button compact-button" hidden>展开全部</button><span id="chaosRunCount" class="count-pill">0</span></div></div><div id="chaosRunComparison"></div><div id="chaosRunList" class="chaos-run-list"></div></section>
+              <section class="panel chaos-preview-panel"><div class="panel-head"><div><p class="section-kicker">PLAN PREVIEW</p><h2>执行计划</h2><p>生成后查看实验规模、故障时序与总时长。</p></div></div><div id="chaosPlanPreview" class="chaos-plan-preview"><div class="empty-state"><span class="chaos-empty-icon" aria-hidden="true">≡</span><strong>等待生成计划</strong><span>完成左侧配置并点击“生成计划”，<br />在这里确认故障与恢复安排。</span></div></div></section>
             </section>
+            <section class="panel chaos-history-panel"><div class="panel-head"><div><p class="section-kicker">RECENT RUNS</p><h2>最近执行</h2><p>查看业务结果与恢复证据，选择记录进行对比。</p></div><div class="chaos-run-head-actions"><select id="chaosRunStatusFilter" aria-label="筛选执行状态"><option value="">全部状态</option><option value="passed">通过</option><option value="assertions_failed">业务失败</option><option value="inconclusive">无法判断</option><option value="cleanup_failed">清理失败</option><option value="interrupted">中断</option></select><button id="chaosCompareRunsBtn" type="button" class="secondary-button compact-button">对比所选</button><button id="chaosToggleRuns" type="button" class="secondary-button compact-button" hidden>展开全部</button><span id="chaosRunCount" class="count-pill">0</span></div></div><div id="chaosRunComparison"></div><div id="chaosRunList" class="chaos-run-list"></div></section>
           </section>
+          <details class="panel chaos-library-panel">
+            <summary><div><p class="section-kicker">EXPERIMENT LIBRARY</p><h2>实验库与回归</h2><span>保存、复用实验，管理版本与重复回归。</span></div><span id="chaosExperimentCount" class="count-pill">0</span><span class="chaos-library-expand">展开</span></summary>
+            <div class="chaos-library-content">
+              <div class="chaos-library-toolbar">
+                <label><span>实验名称</span><input id="chaosExperimentName" maxlength="512" placeholder="例如：战斗丢包恢复" /></label>
+                <label><span>负责人</span><input id="chaosExperimentOwner" maxlength="255" placeholder="团队或负责人" /></label>
+                <label><span>标签</span><input id="chaosExperimentTags" placeholder="冒烟, 战斗" /></label>
+                <div class="button-row"><button id="chaosSaveExperimentBtn" type="button" class="secondary-button">保存为新实验</button><button id="chaosSaveExperimentVersionBtn" type="button" class="secondary-button" disabled>保存新版本</button><button id="chaosRunCampaignBtn" type="button" class="secondary-button">基线 + 重复回归</button></div>
+              </div>
+              <div id="chaosExperimentList" class="chaos-experiment-list"><div class="empty-state"><strong>还没有保存的实验</strong><span>先生成用例，再保存到实验库。</span></div></div>
+            </div>
+          </details>
         </section>
 
         <section class="view scene-layer-view" data-view="scene-layers">
-          <section class="page-intro-card"><div><span class="intro-index">01</span><div><strong>保持相同场景</strong><small>地图、RHI、画质和采样时间一致</small></div></div><i>→</i><div><span class="intro-index">02</span><div><strong>逐层关闭</strong><small>全量、无特效、基础场景各运行一次</small></div></div><i>→</i><div><span class="intro-index">03</span><div><strong>比较层开销</strong><small>图表展示关键性能与相邻层差值</small></div></div></section>
 
           <section class="scene-layer-layout">
             <section class="panel scene-layer-launcher">
@@ -366,7 +349,6 @@
         </section>
 
         <section class="view performance-view" data-view="performance">
-          <section class="page-intro-card"><div><span class="intro-index">01</span><div><strong>运行真实场景</strong><small>选择用例、设备和帧率目标</small></div></div><i>→</i><div><span class="intro-index">02</span><div><strong>分析性能数据</strong><small>帧率、长帧、线程、GPU、内存和温度</small></div></div><i>→</i><div><span class="intro-index">03</span><div><strong>定位主要瓶颈</strong><small>查看证据、限制和进一步分析建议</small></div></div></section>
 
           <section class="performance-diagnosis-layout">
             <section class="panel diagnosis-launcher">
@@ -401,7 +383,8 @@
               <section class="performance-fault-layout"><section class="panel performance-fault-builder"><div class="panel-head fault-panel-head"><div><p class="section-kicker">FAULT EXPERIMENT</p><h2>配置故障验证实验</h2><p>只用于开发和验证诊断算法。</p></div><span class="fault-head-tag">高级工具</span></div><form id="performanceFaultForm" class="performance-fault-form" novalidate>
                 <fieldset class="fault-form-section"><legend><span>1</span><div>运行目标<small>选择设备与真实动作场景</small></div></legend><div class="fault-fields-grid"><label><span>目标平台</span><select id="performanceFaultPlatform"><option value="windows_client">Windows Client</option><option value="android">Android</option></select></label><label><span>设备 ID</span><input id="performanceFaultDevice" value="local-windows-client" required /></label><label class="fault-field-wide"><span>动作场景</span><select id="performanceFaultRecording" required><option value="">正在加载录制用例…</option></select></label><label><span>实验模式</span><select id="performanceFaultControl"><option value="false">故障注入</option><option value="true">无故障对照</option></select></label><label><span>随机种子</span><input id="performanceFaultSeed" type="number" min="0" value="42" required /></label></div></fieldset>
                 <fieldset class="fault-form-section"><legend><span>2</span><div>自动对照<small>只匹配环境完全一致的有效运行</small></div></legend><div class="baseline-auto-card"><div><strong id="performanceFaultBaselineTitle">正在匹配对照基准…</strong><span id="performanceFaultBaselineDetail">将根据设备、动作和环境自动选择。</span></div><label><span>对照运行</span><select id="performanceFaultReferenceControl"><option value="">自动匹配中…</option></select></label></div><details class="fault-advanced-settings"><summary>高级实验设置</summary><div class="fault-fields-grid"><label><span>场景标识</span><input id="performanceFaultScenario" value="recorded-latest" required /></label><label><span>画质配置</span><input id="performanceFaultQuality" value="default" required /></label><label><span>帧预算</span><div class="fault-input-unit"><input id="performanceFaultBudget" type="number" min="1" max="1000" step="0.001" value="16.667" required /><em>ms</em></div></label><label><span>稳定基线超时</span><div class="fault-input-unit"><input id="performanceFaultBaselineTimeout" type="number" min="5" max="120" value="25" required /><em>秒</em></div></label><label><span>评测阶段</span><select id="performanceFaultDataset"><option value="development">日常调试</option><option value="validation">阈值验证</option><option value="test">最终评测</option></select></label><label><span>构建标识</span><input id="performanceFaultBuild" value="local" required /></label></div></details></fieldset>
-                <fieldset class="fault-form-section fault-injection-section"><legend><span>3</span><div>故障负载<small>对照模式下自动禁用</small></div></legend><div class="fault-fields-grid"><label><span>故障类型</span><select id="performanceFaultType"><option value="game_thread_cpu">Game Thread CPU</option><option value="render_thread_cpu">Render Thread CPU</option><option value="gpu">GPU Resolution Pressure</option><option value="memory_retention">进程内存增长 / 驻留</option><option value="memory_churn" disabled>内存抖动（指标未接入）</option><option value="synchronous_asset_load">同步资源加载 Hitch</option></select></label><label><span>故障形态</span><select id="performanceFaultPattern"><option value="sustained">持续</option><option value="burst">周期突发</option><option value="ramp">渐进增强</option></select></label><label><span>持续时间</span><div class="fault-input-unit"><input id="performanceFaultDuration" type="number" min="0.25" max="30" step="0.25" value="5" /><em>秒</em></div></label><label><span>故障强度 <i>可选</i></span><input id="performanceFaultIntensity" type="number" min="0.01" step="0.1" placeholder="由随机种子生成" /></label><label class="fault-field-wide"><span>同步加载软资源路径</span><input id="performanceFaultAsset" placeholder="/Game/.../Asset.Asset" /></label></div></fieldset>
+                <fieldset class="fault-form-section fault-injection-section"><legend><span>3</span><div>故障负载<small>对照模式下自动禁用</small></div></legend><div class="fault-fields-grid"><label><span>故障类型</span><select id="performanceFaultType"><option value="game_thread_cpu">Game Thread CPU</option><option value="render_thread_cpu">Render Thread CPU</option><option value="gpu">GPU Resolution Pressure</option><option value="memory_retention">进程内存增长 / 驻留</option><option value="memory_churn">内存分配器压力</option><option value="memory_bandwidth">内存读写带宽</option><option value="synchronous_asset_load">同步资源加载 Hitch</option></select></label><label><span>故障形态</span><select id="performanceFaultPattern"><option value="sustained">持续</option><option value="burst">周期突发</option><option value="ramp">渐进增强</option></select></label><label><span>持续时间</span><div class="fault-input-unit"><input id="performanceFaultDuration" type="number" min="0.25" max="30" step="0.25" value="5" /><em>秒</em></div></label><label><span>故障强度 <i>可选</i></span><input id="performanceFaultIntensity" type="number" min="0.01" step="0.1" placeholder="由随机种子生成" /></label><label class="fault-field-wide"><span>同步加载软资源路径</span><input id="performanceFaultAsset" placeholder="/Game/.../Asset.Asset" /></label></div></fieldset>
+                <div id="performanceFaultWorkload" class="fault-fields-grid" hidden></div>
                 <div class="fault-form-actions"><button type="submit" class="primary-button fault-submit-button">开始验证实验</button></div><p id="performanceFaultCreateResult" class="fault-create-result" aria-live="polite">准备就绪。</p></form></section>
                 <section class="panel performance-fault-history"><div class="panel-head fault-panel-head"><div><p class="section-kicker">VALIDATION RUNS</p><h2>验证实验记录</h2><p>这里的 F1、IoU 用于评价诊断器，不代表游戏性能。</p></div><span class="fault-head-tag muted">实验数据</span></div><div id="performanceFaultRunList" class="fault-run-list"></div></section></section>
             </div>
@@ -409,40 +392,41 @@
         </section>
 
         <section class="view load-testing-view" data-view="load-testing">
-          <section class="page-intro-card"><div><span class="intro-index">01</span><div><strong>定义压力</strong><small>Bot 数量与阶梯阶段</small></div></div><i>→</i><div><span class="intro-index">02</span><div><strong>代理玩家</strong><small>LoadNode 启动 BotClient</small></div></div><i>→</i><div><span class="intro-index">03</span><div><strong>评估容量</strong><small>SLO、容量点与安全水位</small></div></div></section>
+          <header class="load-workspace-header"><div><p class="section-kicker">SERVER LOAD TESTING</p><h2>服务器压测</h2><p>先确认一个玩家能入服，再逐步寻找容量边界。</p></div><span class="load-node-label"><i></i>本机执行</span></header>
+          <section class="load-environment-panel" aria-label="压测环境检查"><div class="load-environment-head"><div><strong>运行准备</strong><span id="loadTestEnvironmentStatus" aria-live="polite">正在检查本机构建与服务器配置…</span></div><button id="loadTestEnvironmentRefresh" class="secondary-button" type="button">重新检查</button></div><div id="loadTestEnvironmentChecks" class="load-environment-checks"></div><div class="load-environment-action"><p>连接验证只使用一个临时 Bot，不执行阶梯加压。</p><button id="loadTestConnectivityBtn" class="primary-button" type="button" disabled>单 Bot 连接验证 <span aria-hidden="true">↗</span></button></div></section>
           <section class="load-testing-layout">
             <section class="panel load-builder-panel">
-              <div class="panel-head"><div><p class="section-kicker">NEW LOAD RUN</p><h2>构建压测场景</h2><p>按“运行方式 → 房间 → 加压过程”配置，不需要手写场景格式。</p></div><span class="soft-label">本机压测</span></div>
+              <div class="panel-head"><div><p class="section-kicker">CONFIGURATION</p><h2>配置场景</h2><p>设置玩家行为、房间和加压曲线。</p></div></div>
               <form id="loadTestForm" class="load-test-form">
                 <section class="load-form-section">
-                  <header><b>1</b><div><strong>运行方式与玩家行为</strong><span>决定使用模拟流程还是真实 Win64 BotClient，以及玩家产生哪些网络行为。</span></div></header>
+                  <header><b>01</b><div><strong>玩家与行为</strong><span>模拟验证流程，真实 Bot 验证游戏行为。</span></div></header>
                   <div class="load-form-grid">
                     <label class="load-span-2"><span>场景名称</span><input id="loadTestName" value="Lyra 玩家连接阶梯压测" required /></label>
-                    <label><span>执行模式</span><select id="loadTestExecutor"><option value="simulated">模拟 Bot（先验证流程）</option><option value="unreal_headless">Win64 Headless Bot（正式压测）</option></select></label>
-                    <label><span>玩家行为</span><select id="loadTestBehavior"><option value="movement">联网移动</option><option value="scripted_combat">联网脚本战斗（固定序列）</option><option value="autonomous_combat">联网自主战斗（状态机）</option><option value="mixed" selected>移动 + 联网自主战斗</option></select></label>
+                    <label><span>执行模式</span><select id="loadTestExecutor"><option value="unreal_headless" selected>真实 Win64 Bot</option><option value="simulated">模拟流程</option></select></label>
+                    <label><span>玩家行为</span><select id="loadTestBehavior"><option value="movement" selected>联网移动（先验证连接与同步）</option><option value="scripted_combat">联网脚本战斗（固定序列）</option><option value="autonomous_combat">联网自主战斗（状态机）</option><option value="mixed">移动 + 联网自主战斗</option></select></label>
                     <label id="loadTestCombatRatioField"><span>战斗玩家占比</span><div class="fault-input-unit"><input id="loadTestCombatRatio" type="number" min="1" max="99" value="50" /><em>%</em></div></label>
-                    <div id="loadTestAutonomousFields" class="load-conditional-grid load-span-full">
+                    <details id="loadTestAutonomousFields" class="load-advanced-fields load-span-full"><summary>自主战斗参数 <span>距离与开火节奏</span></summary><div class="load-conditional-grid">
                       <label><span>自主战斗保持距离</span><div class="fault-input-unit"><input id="loadTestCombatDistance" type="number" min="100" max="10000" value="1400" required /><em>uu</em></div></label>
                       <label><span>自主战斗开火间隔</span><div class="fault-input-unit"><input id="loadTestFireInterval" type="number" min="0.05" max="10" step="0.05" value="0.35" required /><em>秒</em></div></label>
-                      <div class="load-inline-note"><strong>联网自主战斗</strong><span>客户端根据已复制的敌方 Pawn 选敌、追击和瞄准，再通过 Enhanced Input 开火；死亡后等待新 Pawn。</span></div>
-                    </div>
+                      <div class="load-inline-note load-span-full"><strong>自主战斗</strong><span>玩家自动选敌、移动、瞄准和开火，死亡后等待复活。</span></div>
+                    </div></details>
                     <input id="loadTestDispatch" type="hidden" value="local" />
                   </div>
                 </section>
 
                 <section class="load-form-section">
-                  <header><b>2</b><div><strong>服务器与房间</strong><span>已有服务器用于单房间；需要超过 16 个联网玩家时，选择平台多房间。</span></div></header>
+                  <header><b>02</b><div><strong>服务器与房间</strong><span>默认由平台启动一个本机房间，结束后自动回收。</span></div></header>
                   <div class="load-form-grid">
-                    <label><span>房间方式</span><select id="loadTestTopologyMode"><option value="external">连接已有单房间服务器</option><option value="managed">平台启动本机多房间</option></select></label>
+                    <label class="load-span-full"><span>服务器来源</span><select id="loadTestTopologyMode"><option value="managed" selected>平台启动本机房间（推荐）</option><option value="external">连接已经启动的服务器</option></select></label>
                     <label class="load-span-2"><span>游戏地图</span><select id="loadTestMap" required><option value="/ShooterMaps/Maps/L_Expanse">正在加载项目地图…</option></select></label>
                     <label><span>随机种子</span><input id="loadTestSeed" type="number" min="0" max="2147483647" value="1001" required /><small>固定后可复现 Bot 的随机移动与房间分配</small></label>
                     <input id="loadTestLaunchServers" type="checkbox" hidden />
                     <div id="loadTestExternalFields" class="load-conditional-grid load-span-full">
                       <label><span>服务器地址</span><input id="loadTestServer" value="127.0.0.1:7777" required /></label>
-                      <div class="load-inline-note"><strong>单房间模式</strong><span>连接已经运行的服务器，最多配置 16 个 Headless 联网玩家。</span></div>
+                      <div class="load-inline-note"><strong>需要提前启动服务器</strong><span>平台只连接此地址。未运行的游戏服务器会导致入服超时。</span></div>
                     </div>
                     <div id="loadTestManagedFields" class="load-conditional-grid load-span-full" hidden>
-                      <label><span>房间数</span><input id="loadTestRoomCount" type="number" min="1" max="32" value="2" required /></label>
+                      <label><span>房间数</span><input id="loadTestRoomCount" type="number" min="1" max="32" value="1" required /></label>
                       <label><span>每房间联网玩家上限</span><input id="loadTestRoomLimit" type="number" min="1" max="16" value="16" readonly /></label>
                       <label><span>每房间 Lyra 原生 AI</span><input id="loadTestNativeBots" type="number" min="0" max="255" value="0" required /></label>
                       <label><span>起始端口</span><input id="loadTestBasePort" type="number" min="1024" max="65535" value="7777" required /></label>
@@ -452,32 +436,35 @@
                 </section>
 
                 <section class="load-form-section">
-                  <header><b>3</b><div><strong>加压过程</strong><span>每一行是一段运行时间。平台会从上一阶段人数平滑调整到本阶段目标人数。</span></div></header>
+                  <header><b>03</b><div><strong>加压曲线</strong><span>人数逐步增加，保持阶段用于判断安全容量。</span></div></header>
                   <div class="load-form-grid">
-                    <label><span>本次 Headless 玩家上限</span><input id="loadTestMaxUsers" type="number" min="1" max="16" value="16" required /><small id="loadTestMaxUsersHint">单房间最多 16 人</small></label>
-                    <label><span>Bot 就绪 P95 上限</span><div class="fault-input-unit"><input id="loadTestP95" type="number" min="1" value="500" /><em>ms</em></div></label>
+                    <label><span>本次 Headless 玩家上限</span><input id="loadTestMaxUsers" type="number" min="1" max="16" value="4" required /><small id="loadTestMaxUsersHint">先使用 4 个 Client 验证</small></label>
+                    <label><span>Bot 就绪 P95 上限</span><div class="fault-input-unit"><input id="loadTestP95" type="number" min="1" value="30000" /><em>ms</em></div></label>
                     <label><span>行为成功率下限</span><div class="fault-input-unit"><input id="loadTestSuccessRate" type="number" min="0" max="100" step="0.01" value="99.5" /><em>%</em></div></label>
                     <div id="loadTestPhaseEditor" class="load-phase-editor load-span-full">
-                      <p class="load-phase-explanation"><strong>怎么执行：</strong>阶段持续时间内，Bot 数量从上一行的目标值匀速变到本行目标值。例如“4 人 → 16 人，60 秒”表示 60 秒内逐步加到 16 人；若要在 16 人下持续观察，再添加一行“16 人，60 秒”。</p>
+                      <div id="loadTestRampPreview" class="load-ramp-preview" aria-label="配置的加压曲线"></div>
+                      <p class="load-phase-explanation">阶段持续时间内，Bot 数量平滑变化；同一人数保持至少 30 秒，才会纳入容量判断。</p>
                       <div class="load-phase-head"><span>阶段名称</span><span>目标玩家数</span><span>持续时间</span><span></span></div>
                       <div id="loadTestPhaseRows" class="load-phase-rows">
-                        <div class="load-phase-row" data-load-phase><input data-phase-name value="预热" aria-label="阶段名称" /><input data-phase-users type="number" min="0" value="4" aria-label="目标玩家数" /><div class="fault-input-unit"><input data-phase-duration type="number" min="1" value="30" aria-label="持续秒数" /><em>秒</em></div><button type="button" class="icon-button" data-remove-load-phase aria-label="删除阶段">×</button></div>
-                        <div class="load-phase-row" data-load-phase><input data-phase-name value="加压到 8 人" aria-label="阶段名称" /><input data-phase-users type="number" min="0" value="8" aria-label="目标玩家数" /><div class="fault-input-unit"><input data-phase-duration type="number" min="1" value="60" aria-label="持续秒数" /><em>秒</em></div><button type="button" class="icon-button" data-remove-load-phase aria-label="删除阶段">×</button></div>
-                        <div class="load-phase-row" data-load-phase><input data-phase-name value="加压到 16 人" aria-label="阶段名称" /><input data-phase-users type="number" min="0" value="16" aria-label="目标玩家数" /><div class="fault-input-unit"><input data-phase-duration type="number" min="1" value="60" aria-label="持续秒数" /><em>秒</em></div><button type="button" class="icon-button" data-remove-load-phase aria-label="删除阶段">×</button></div>
-                        <div class="load-phase-row" data-load-phase><input data-phase-name value="降载结束" aria-label="阶段名称" /><input data-phase-users type="number" min="0" value="0" aria-label="目标玩家数" /><div class="fault-input-unit"><input data-phase-duration type="number" min="1" value="15" aria-label="持续秒数" /><em>秒</em></div><button type="button" class="icon-button" data-remove-load-phase aria-label="删除阶段">×</button></div>
+                        <div class="load-phase-row" data-load-phase><input data-phase-name value="预热" aria-label="阶段名称" /><input data-phase-users type="number" min="0" value="1" aria-label="目标玩家数" /><div class="fault-input-unit"><input data-phase-duration type="number" min="1" value="20" aria-label="持续秒数" /><em>秒</em></div><button type="button" class="icon-button" data-remove-load-phase aria-label="删除阶段">×</button></div>
+                        <div class="load-phase-row" data-load-phase><input data-phase-name value="加压到 2 人" aria-label="阶段名称" /><input data-phase-users type="number" min="0" value="2" aria-label="目标玩家数" /><div class="fault-input-unit"><input data-phase-duration type="number" min="1" value="20" aria-label="持续秒数" /><em>秒</em></div><button type="button" class="icon-button" data-remove-load-phase aria-label="删除阶段">×</button></div>
+                        <div class="load-phase-row" data-load-phase><input data-phase-name value="保持 2 人" aria-label="阶段名称" /><input data-phase-users type="number" min="0" value="2" aria-label="目标玩家数" /><div class="fault-input-unit"><input data-phase-duration type="number" min="1" value="30" aria-label="持续秒数" /><em>秒</em></div><button type="button" class="icon-button" data-remove-load-phase aria-label="删除阶段">×</button></div>
+                        <div class="load-phase-row" data-load-phase><input data-phase-name value="加压到 4 人" aria-label="阶段名称" /><input data-phase-users type="number" min="0" value="4" aria-label="目标玩家数" /><div class="fault-input-unit"><input data-phase-duration type="number" min="1" value="25" aria-label="持续秒数" /><em>秒</em></div><button type="button" class="icon-button" data-remove-load-phase aria-label="删除阶段">×</button></div>
+                        <div class="load-phase-row" data-load-phase><input data-phase-name value="保持 4 人" aria-label="阶段名称" /><input data-phase-users type="number" min="0" value="4" aria-label="目标玩家数" /><div class="fault-input-unit"><input data-phase-duration type="number" min="1" value="30" aria-label="持续秒数" /><em>秒</em></div><button type="button" class="icon-button" data-remove-load-phase aria-label="删除阶段">×</button></div>
+                        <div class="load-phase-row" data-load-phase><input data-phase-name value="降载结束" aria-label="阶段名称" /><input data-phase-users type="number" min="0" value="0" aria-label="目标玩家数" /><div class="fault-input-unit"><input data-phase-duration type="number" min="1" value="8" aria-label="持续秒数" /><em>秒</em></div><button type="button" class="icon-button" data-remove-load-phase aria-label="删除阶段">×</button></div>
                       </div>
                       <button id="loadTestAddPhase" class="secondary-button load-add-phase" type="button">＋ 添加阶段</button>
                     </div>
                   </div>
                 </section>
 
-                <div id="loadTestLiveSummary" class="load-live-summary"><div><span>房间</span><strong>1</strong></div><div><span>联网名额</span><strong>16</strong></div><div><span>阶段峰值</span><strong>16</strong></div><div><span>预计时长</span><strong>165 秒</strong></div></div>
-                <div class="load-submit-row"><label class="switch-row"><input id="loadTestExecute" type="checkbox" checked /><span>创建后立即执行</span></label><div class="button-row"><button id="loadTestValidateBtn" class="secondary-button" type="button">检查配置</button><button type="submit" class="primary-button">创建压测任务</button></div></div>
+                <div id="loadTestLiveSummary" class="load-live-summary"><div><span>房间</span><strong>1</strong></div><div><span>联网名额</span><strong>16</strong></div><div><span>阶段峰值</span><strong>4</strong></div><div><span>预计时长</span><strong>133 秒</strong></div></div>
+                <div class="load-submit-row"><label class="switch-row"><input id="loadTestExecute" type="checkbox" checked /><span>立即执行</span></label><div class="button-row"><button id="loadTestValidateBtn" class="secondary-button" type="button">校验配置</button><button id="loadTestCapacityBtn" type="submit" class="primary-button">创建容量压测</button></div></div>
                 <p id="loadTestBuilderStatus" class="step" aria-live="polite">配置完成后先检查，确认人数和房间分配正确。</p>
               </form>
             </section>
             <section class="panel load-runs-panel">
-              <div class="panel-head"><div><p class="section-kicker">CAPACITY RUNS</p><h2>压测记录</h2><p>展示阶段进度、实际玩家、延迟和容量结论。</p></div><span id="loadTestRunCount" class="count-pill">0</span></div>
+              <div class="panel-head"><div><p class="section-kicker">RUNS & RESULTS</p><h2>运行与结果</h2><p>最新运行优先展示，历史详情按需展开。</p></div><span id="loadTestRunCount" class="count-pill">0</span></div>
               <div id="loadTestRunList" class="load-test-run-list"><div class="empty-state"><strong>还没有压测记录</strong><span>先创建一个模拟场景验证完整流程。</span></div></div>
             </section>
           </section>
@@ -502,6 +489,8 @@
       </main>
     </div>
     <script src="./api-client.js?v=20260821-test-knowledge-v2"></script>
-    <script src="./app.js?v=20260916-agent-investigations-v2"></script>
+    <script src="./test-generation.js?v=20261008-test-generation-v2"></script>
+    <script src="./agent-connection.js?v=20261009-service-connections"></script>
+    <script src="./app.js?v=20261012-load-workspace"></script>
   </body>
 </html>

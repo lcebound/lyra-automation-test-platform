@@ -29,6 +29,7 @@ class TestSpec:
     requirement_refs: list[dict[str, Any]] = field(default_factory=list)
     environment: dict[str, Any] = field(default_factory=dict)
     oracle_contracts: list[dict[str, Any]] = field(default_factory=list)
+    design_contracts: list[dict[str, Any]] = field(default_factory=list)
     requested_platforms: list[str] = field(default_factory=list)
     recommended_runner: str = ""
     design_version: int = 0
@@ -55,6 +56,7 @@ class TestSpec:
             "requirement_refs": self.requirement_refs,
             "environment": self.environment,
             "oracle_contracts": self.oracle_contracts,
+            "design_contracts": self.design_contracts,
             "requested_platforms": self.requested_platforms,
             "recommended_runner": self.recommended_runner,
             "design_version": self.design_version,
@@ -82,6 +84,7 @@ class TestSpec:
             requirement_refs=_dict_list(value.get("requirement_refs")),
             environment=dict(value.get("environment") or {}) if isinstance(value.get("environment"), dict) else {},
             oracle_contracts=_dict_list(value.get("oracle_contracts")),
+            design_contracts=_dict_list(value.get("design_contracts")),
             requested_platforms=_string_list(value.get("requested_platforms")),
             recommended_runner=str(value.get("recommended_runner") or ""),
             design_version=int(value.get("design_version") or 0),

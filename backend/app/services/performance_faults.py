@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
+from app.services.fault_workload import FaultWorkload, validate_workload
 
 
 FaultType = Literal[
@@ -17,6 +18,7 @@ FaultType = Literal[
     "gpu",
     "memory_retention",
     "memory_churn",
+    "memory_bandwidth",
     "synchronous_asset_load",
 ]
 DetectionType = Literal[
@@ -38,6 +40,9 @@ class FaultRequest(BaseModel):
     intensity: float | None = Field(default=None, gt=0)
     asset_path: str = Field(default="", max_length=1024)
     pattern: Literal["sustained", "burst", "ramp", "step", "growth", "recover"] = "sustained"
+    workload: FaultWorkload | None = None
+    workload_version: Literal[1, 2, 3] = 1
+    stop_timeout_seconds: float = Field(default=5, ge=0.05, le=30)
 
     @model_validator(mode="after")
     def validate_type_specific_fields(self) -> "FaultRequest":
@@ -47,6 +52,7 @@ class FaultRequest(BaseModel):
             "gpu": 200.0,
             "memory_retention": 128.0,
             "memory_churn": 32.0,
+            "memory_bandwidth": 4096.0,
             "synchronous_asset_load": 1.0,
         }
         if self.intensity is not None and self.intensity > limits[self.type]:
@@ -59,10 +65,22 @@ class FaultRequest(BaseModel):
             "gpu": {"sustained", "ramp"},
             "memory_retention": {"sustained", "step", "growth", "recover", "ramp"},
             "memory_churn": {"sustained", "burst"},
+            "memory_bandwidth": {"sustained", "burst", "ramp"},
             "synchronous_asset_load": {"sustained"},
         }
         if self.pattern not in supported_patterns[self.type]:
             raise ValueError(f"{self.type} does not support pattern {self.pattern}")
+        if self.workload is not None or self.type == "memory_bandwidth":
+            self.workload_version = max(2, self.workload_version)
+            if self.workload is None:
+                self.workload = FaultWorkload()
+        elif self.workload_version >= 2:
+            self.workload = FaultWorkload()
+        if self.workload is not None:
+            self.workload_version = max(self.workload_version, self.workload.required_version)
+            if self.workload.phase_duration is not None and "duration_seconds" not in self.model_fields_set:
+                self.duration_seconds = self.workload.phase_duration
+        validate_workload(self.type, self.duration_seconds, self.pattern, self.intensity, self.workload)
         return self
 
 
@@ -99,6 +117,9 @@ class PlannedFault(BaseModel):
     intensity: float
     asset_path: str = ""
     pattern: str = "sustained"
+    workload: FaultWorkload | None = None
+    workload_version: Literal[1, 2, 3] = 1
+    stop_timeout_seconds: float = Field(default=5, ge=0.05, le=30)
 
 
 class FaultPlan(BaseModel):
@@ -126,6 +147,7 @@ DEFAULT_INTENSITIES: dict[str, tuple[float, float]] = {
     "gpu": (125.0, 175.0),
     "memory_retention": (24.0, 96.0),
     "memory_churn": (4.0, 16.0),
+    "memory_bandwidth": (128.0, 512.0),
     "synchronous_asset_load": (1.0, 1.0),
 }
 
@@ -138,6 +160,11 @@ def generate_fault_plan(config: FaultPlanConfig) -> FaultPlan:
     for index, requested in enumerate(config.faults):
         low, high = DEFAULT_INTENSITIES[requested.type]
         intensity = requested.intensity if requested.intensity is not None else rng.uniform(low, high)
+        if requested.type == "memory_retention" and requested.workload:
+            intensity = min(intensity, requested.workload.max_live_mib)
+        workload = requested.workload
+        if workload and "seed" not in workload.model_fields_set:
+            workload = workload.model_copy(update={"seed": (config.seed + index) % (2**31)})
         jitter = rng.uniform(0.0, config.gap_seconds) if config.gap_seconds else 0.0
         cursor += jitter
         planned.append(PlannedFault(
@@ -148,6 +175,9 @@ def generate_fault_plan(config: FaultPlanConfig) -> FaultPlan:
             intensity=round(intensity, 6),
             asset_path=requested.asset_path,
             pattern=requested.pattern,
+            workload=workload,
+            workload_version=requested.workload_version,
+            stop_timeout_seconds=requested.stop_timeout_seconds,
         ))
         cursor += requested.duration_seconds + config.gap_seconds
     total = cursor + config.cooldown_seconds
@@ -952,6 +982,7 @@ class RobustPerformanceDetector:
 
 class GroundTruthInterval(BaseModel):
     fault_id: str
+    workload_evidence: dict = Field(default_factory=dict)
     type: FaultType
     actual_start_ns: int
     actual_end_ns: int

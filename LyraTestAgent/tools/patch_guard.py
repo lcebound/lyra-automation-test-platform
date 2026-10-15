@@ -4,7 +4,7 @@ import argparse
 import fnmatch
 import json
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 DEFAULT_ALLOWED = [
@@ -29,7 +29,7 @@ def patch_guard(diff_text: str, dependency_fix: bool = False) -> dict[str, objec
         for path in modified_files
         if _matches_any(path, DEFAULT_FORBIDDEN) and not _matches_any(path, DEFAULT_ALLOWED)
     ]
-    outside_allowed = [path for path in modified_files if not _matches_any(path, DEFAULT_ALLOWED)]
+    outside_allowed = [path for path in modified_files if not _allowed_path(path, dependency_fix)]
     build_cs_edits = [path for path in modified_files if path.endswith(".Build.cs")]
     dangerous = [cmd for cmd in DANGEROUS_COMMANDS if cmd.lower() in diff_text.lower()]
     missing_hunks = _new_files_without_hunks(diff_text)
@@ -118,6 +118,19 @@ def _new_files_without_hunks(diff_text: str) -> list[str]:
 
 def _matches_any(path: str, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatch(path, pattern) for pattern in patterns)
+
+
+def _allowed_path(path: str, dependency_fix: bool) -> bool:
+    if _matches_any(path, DEFAULT_ALLOWED):
+        return True
+    parts = PurePosixPath(path).parts
+    return bool(
+        dependency_fix
+        and path.endswith(".Build.cs")
+        and parts[:1] == ("Plugins",)
+        and "Source" in parts
+        and ".." not in parts
+    )
 
 
 def _placeholder_findings(diff_text: str) -> list[dict[str, object]]:

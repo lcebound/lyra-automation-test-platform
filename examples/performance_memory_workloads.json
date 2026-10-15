@@ -1,0 +1,56 @@
+{
+  "target_platform": "windows_client",
+  "device_id": "local-windows-client",
+  "plan": {
+    "seed": 42,
+    "warmup_seconds": 8,
+    "cooldown_seconds": 5,
+    "gap_seconds": 2,
+    "faults": [
+      {
+        "type": "memory_retention",
+        "duration_seconds": 6,
+        "intensity": 64,
+        "pattern": "recover",
+        "workload_version": 3,
+        "workload": {
+          "execution_thread": "worker",
+          "max_live_mib": 128,
+          "ramp_up_seconds": 2,
+          "hold_seconds": 2,
+          "ramp_down_seconds": 2
+        }
+      },
+      {
+        "type": "memory_churn",
+        "duration_seconds": 6,
+        "pattern": "sustained",
+        "workload_version": 3,
+        "workload": {
+          "execution_thread": "worker",
+          "min_block_bytes": 64,
+          "max_block_bytes": 1048576,
+          "min_lifetime_ms": 20,
+          "max_lifetime_ms": 1000,
+          "max_live_blocks": 1024,
+          "max_live_mib": 64,
+          "touch_pages": false,
+          "target_allocations_per_sec": 1000,
+          "max_mib_per_sec": 64
+        }
+      },
+      {
+        "type": "memory_bandwidth",
+        "duration_seconds": 6,
+        "intensity": 256,
+        "pattern": "sustained",
+        "workload_version": 2,
+        "workload": {
+          "execution_thread": "worker",
+          "buffer_mib": 16,
+          "chunk_bytes": 262144
+        }
+      }
+    ]
+  }
+}

@@ -15,6 +15,22 @@ from LyraTestAgent.tools.semantic_resolver import (
     semantic_keys,
 )
 from LyraTestAgent.tools.test_ir import owning_test_class, parse_test_classes
+from LyraTestAgent.tools.cpp_value_flow import api_evidence
+
+
+@dataclass(frozen=True)
+class ApiBinding:
+    owner: str
+    method: str
+    signature: str
+    header: str
+    access: str = "unknown"
+    receiver_type: str = ""
+    source_revision: str = ""
+    evidence_ids: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.__dict__.copy()
 
 
 @dataclass(frozen=True)
@@ -32,6 +48,8 @@ class RequirementBinding:
     status: str
     binding_kind: str = "api"
     no_op_reason: str = ""
+    api_bindings: list[ApiBinding] = field(default_factory=list)
+    checkpoint_after: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -48,6 +66,8 @@ class RequirementBinding:
             "status": self.status,
             "binding_kind": self.binding_kind,
             "no_op_reason": self.no_op_reason,
+            "api_bindings": [item.to_dict() for item in self.api_bindings],
+            "checkpoint_after": self.checkpoint_after,
         }
 
 
@@ -99,6 +119,20 @@ class ImplementationSpec:
                 status=str(item.get("status") or "unbound"),
                 binding_kind=str(item.get("binding_kind") or "api"),
                 no_op_reason=str(item.get("no_op_reason") or ""),
+                checkpoint_after=str(item.get("checkpoint_after") or ""),
+                api_bindings=[
+                    ApiBinding(
+                        owner=str(entry.get("owner") or ""),
+                        method=str(entry.get("method") or ""),
+                        signature=str(entry.get("signature") or ""),
+                        header=str(entry.get("header") or ""),
+                        access=str(entry.get("access") or "unknown"),
+                        receiver_type=str(entry.get("receiver_type") or ""),
+                        source_revision=str(entry.get("source_revision") or ""),
+                        evidence_ids=[str(value) for value in entry.get("evidence_ids", []) or []],
+                    )
+                    for entry in item.get("api_bindings", []) or [] if isinstance(entry, dict)
+                ],
             )
             for item in value.get("bindings", []) or []
             if isinstance(item, dict)
@@ -292,13 +326,15 @@ def review_generated_trace(patch_text: str, spec: ImplementationSpec) -> dict[st
                 segment_start - method_start_line : next_marker_line - method_start_line
             ]
             evidence_lines = (
-                _binding_api_evidence_lines(binding, segment_lines, segment_start)
+                [item for function in dict.fromkeys(binding.functions)
+                 for item in api_evidence(added_text, binding.requirement_id, function, binding.phase, binding.checkpoint_after)]
                 if binding_driven
                 else _binding_evidence_lines(binding, segment_lines, segment_start)
             )
         else:
             evidence_lines = (
-                _binding_api_evidence_lines(binding, method_lines, method_start_line)
+                [item for function in dict.fromkeys(binding.functions)
+                 for item in api_evidence(added_text, binding.requirement_id, function, binding.phase, binding.checkpoint_after)]
                 if binding_driven
                 else _binding_evidence_lines(binding, method_lines, method_start_line)
             )
@@ -313,7 +349,7 @@ def review_generated_trace(patch_text: str, spec: ImplementationSpec) -> dict[st
             evidence_near_marker = bool(
                 marker_line
                 and evidence_lines
-                and all(marker_line <= int(item["line"]) <= marker_line + 12 for item in evidence_lines)
+                and all(marker_line <= int(item["line"]) < (next_marker_line if binding_driven and marker_in_method else marker_line + 13) for item in evidence_lines)
             )
             if evidence_near_marker:
                 semantic_binding_evidence_count += 1
@@ -493,6 +529,58 @@ def requirements_for_testspec(testspec: TestSpec) -> list[tuple[str, str, str]]:
     return _requirements(testspec)
 
 
+def design_contracts_for_testspec(testspec: TestSpec) -> dict[str, dict[str, Any]]:
+    """Check that imported design contracts still describe this exact TestSpec version."""
+    if not testspec.design_contracts:
+        return {}
+    requirements = {requirement_id: (phase, goal) for requirement_id, phase, goal in _requirements(testspec)}
+    contracts: dict[str, dict[str, Any]] = {}
+    for item in testspec.design_contracts:
+        requirement_id = str(item.get("requirement_id") or "")
+        if requirement_id in contracts or requirement_id not in requirements:
+            raise ValueError(f"设计契约 ID 重复或不存在：{requirement_id}")
+        phase, goal = requirements[requirement_id]
+        if item.get("phase") != phase or item.get("goal") != goal:
+            raise ValueError(f"设计契约与 TestSpec 不一致：{requirement_id}")
+        if not str(item.get("source_id") or "").strip():
+            raise ValueError(f"设计契约缺少来源 ID：{requirement_id}")
+        repeat = item.get("repeat", 1)
+        if phase == "act" and (type(repeat) is not int or repeat < 1):
+            raise ValueError(f"设计动作次数无效：{requirement_id}")
+        if phase == "assert" and str(item.get("checkpoint_after") or "") not in {
+            key for key, (value_phase, _) in requirements.items() if value_phase == "act"
+        }:
+            raise ValueError(f"设计断言缺少有效动作 checkpoint：{requirement_id}")
+        if item.get("source_kind") == "oracle" and not str(item.get("operator") or ""):
+            raise ValueError(f"设计 Oracle 缺少算子：{requirement_id}")
+        contracts[requirement_id] = item
+    if set(contracts) != set(requirements):
+        raise ValueError(f"设计契约未覆盖全部 TestSpec 条目：{sorted(set(requirements) - set(contracts))}")
+    return contracts
+
+
+def execution_sequence_for_testspec(testspec: TestSpec) -> list[dict[str, Any]]:
+    contracts = design_contracts_for_testspec(testspec)
+    requirements = _requirements(testspec)
+    if not contracts:
+        return execution_sequence_for_requirements(requirements)
+    by_action: dict[str, list[tuple[str, str, str]]] = {
+        requirement_id: [] for requirement_id, phase, _ in requirements if phase == "act"
+    }
+    for requirement in requirements:
+        if requirement[1] == "assert":
+            by_action[contracts[requirement[0]]["checkpoint_after"]].append(requirement)
+    ordered = [item for item in requirements if item[1] == "arrange"]
+    for action in (item for item in requirements if item[1] == "act"):
+        ordered.append(action)
+        ordered.extend(by_action[action[0]])
+    return [{
+        "requirement_id": requirement_id, "phase": phase, "text": goal,
+        "semantic_keys": _positive_semantics(goal),
+        "checkpoint_after": str(contracts[requirement_id].get("checkpoint_after") or ""),
+    } for requirement_id, phase, goal in ordered]
+
+
 def execution_sequence_for_requirements(
     requirements: list[tuple[str, str, str]],
 ) -> list[dict[str, Any]]:
@@ -627,7 +715,16 @@ def _bind_requirements(
             else:
                 missing.append("unclassified_requirement")
         sources = _source_bindings(keys, related_sources)
-        source_functions = [function for item in sources for function in item["functions"]][:12]
+        api_bindings = [
+            ApiBinding(
+                owner=item["symbol"], method=function.split("(", 1)[0].strip().split()[-1],
+                signature=function, header=item["header"],
+                access=item.get("access_by_function", {}).get(function, "unknown"),
+                receiver_type=item["symbol"], source_revision=item.get("source_revision", ""),
+            )
+            for item in sources for function in item["functions"] if function.strip()
+        ][:12]
+        source_functions = [item.signature for item in api_bindings]
         explicit_no_op = phase == "arrange" and not source_functions and "harness:arrange" in evidence
         bindings.append(
             RequirementBinding(
@@ -644,6 +741,7 @@ def _bind_requirements(
                 status="bound" if not missing else "unbound",
                 binding_kind="no_op" if explicit_no_op else "api",
                 no_op_reason="参考夹具已完成该准备步骤。" if explicit_no_op else "",
+                api_bindings=api_bindings,
             )
         )
     return bindings
@@ -653,7 +751,8 @@ def _source_bindings(keys: list[str], related_sources: list[dict[str, Any]]) -> 
     selected: list[dict[str, Any]] = []
     terms = {term.lower() for key in keys for term in SEMANTIC_TERMS[key]}
     for source in related_sources:
-        functions = [str(value) for value in source.get("functions", []) or []]
+        callable_values = source.get("callable_functions") if "callable_functions" in source else source.get("functions", [])
+        functions = [str(value) for value in callable_values or []]
         focused = " ".join(
             [str(source.get("symbol") or ""), str(source.get("header") or ""), *functions]
         ).lower()
@@ -661,7 +760,14 @@ def _source_bindings(keys: list[str], related_sources: list[dict[str, Any]]) -> 
             symbol = str(source.get("symbol") or "")
             header = str(source.get("header") or "")
             if symbol and header:
-                selected.append({"symbol": symbol, "header": header, "functions": functions})
+                selected.append({
+                    "symbol": symbol, "header": header, "functions": functions,
+                    "access_by_function": {
+                        str(detail.get("name")): str(detail.get("access") or "unknown")
+                        for detail in source.get("function_details", []) or [] if isinstance(detail, dict)
+                    },
+                    "source_revision": str(source.get("source_revision") or ""),
+                })
     return selected[:4]
 
 

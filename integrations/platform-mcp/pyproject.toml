@@ -16,5 +16,8 @@ dependencies = [
 [project.scripts]
 lyra-platform-mcp = "platform_mcp.server:main"
 
+[project.optional-dependencies]
+dev = ["pytest==8.3.4"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/platform_mcp"]

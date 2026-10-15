@@ -21,12 +21,12 @@ from LyraTestAgent.tools.implementation_plan import (
     build_implementation_plan,
     promote_plan_with_bindings,
 )
-from LyraTestAgent.tools.implementation_spec import ImplementationSpec, RequirementBinding
+from LyraTestAgent.tools.implementation_spec import ApiBinding, ImplementationSpec, RequirementBinding
 from LyraTestAgent.tools.testspec import TestSpec
 
 
 class PlanningModesTests(unittest.TestCase):
-    def test_direct_and_composed_paths_share_grounded_mode(self) -> None:
+    def test_reference_without_indexed_owner_does_not_claim_grounded_mode(self) -> None:
         testspec = TestSpec(
             test_name="Lyra.Generated.Action",
             target_module="ShooterTestsRuntime",
@@ -72,12 +72,10 @@ class PlanningModesTests(unittest.TestCase):
             with patch("LyraTestAgent.tools.implementation_plan.build_implementation_spec", return_value=composed_spec):
                 composed = build_implementation_plan(testspec, root, reference, [])
 
-        self.assertEqual(direct.mode, GROUNDED_MODE)
-        self.assertEqual(composed.mode, GROUNDED_MODE)
-        self.assertEqual(direct.planning_status, PLAN_READY)
-        self.assertEqual(composed.planning_status, PLAN_READY)
-        self.assertFalse(direct.requires_synthesis)
-        self.assertTrue(composed.requires_synthesis)
+        self.assertEqual(direct.mode, EXPLORATORY_MODE)
+        self.assertEqual(composed.mode, EXPLORATORY_MODE)
+        self.assertEqual(direct.planning_status, PLAN_EXPLORATION_REQUIRED)
+        self.assertEqual(composed.planning_status, PLAN_EXPLORATION_REQUIRED)
 
     def test_unseen_behavior_enters_exploration_with_source_hypotheses(self) -> None:
         testspec = TestSpec(
@@ -249,6 +247,10 @@ def _binding(
         status="bound",
         binding_kind="no_op" if phase == "arrange" and not functions else "api",
         no_op_reason="fixture owns setup" if phase == "arrange" and not functions else "",
+        api_bindings=[
+            ApiBinding(owner=symbols[0], method=function, signature=function, header="Source/Game/PhaseGateComponent.h")
+            for function in functions
+        ],
     )
 
 

@@ -43,7 +43,7 @@ class ReportGeneratorTests(unittest.TestCase):
         self.assertIn("## 日志诊断", report)
         self.assertIn("## 实现规格与需求追踪", report)
         self.assertIn("- 目标模块编译：通过", report)
-        self.assertIn("- 构建失败归因：passed", report)
+        self.assertIn("- 构建范围与结果：passed", report)
         self.assertIn("- 需求—代码覆盖率：1.0", report)
         self.assertIn('"error_count": 1', report)
 

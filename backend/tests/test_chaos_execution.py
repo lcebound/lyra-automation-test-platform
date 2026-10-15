@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import tempfile
 import unittest
 from pathlib import Path
@@ -531,6 +532,32 @@ class ChaosExecutionTests(unittest.TestCase):
         self.assertFalse(result["passed"])
         self.assertTrue(result["actual"])
         self.assertEqual(result["sample_count"], 4)
+
+    def test_during_fault_observes_until_actual_stop_after_planned_end(self):
+        now = [0.0]
+        stopped = threading.Event()
+
+        def advance(seconds):
+            now[0] += seconds
+            if now[0] >= 2:
+                stopped.set()
+
+        bridge = Bridge([{"player": {"ready": True}}])
+        evaluator = ChaosAssertionEvaluator(
+            bridge, clock=lambda: now[0], sleep=advance,
+        )
+        assertion = ChaosAssertion(
+            assertion_id="extended", phase="during_fault",
+            observer_role_id="windows_client", metric="player.ready",
+            operator="equals", expected=True,
+        )
+        result = evaluator._observe(
+            self.handle, [assertion], "during_fault", self.artifacts,
+            self.context, None, observation_seconds=1, stop_event=stopped,
+        )[0]
+        self.assertTrue(result["passed"])
+        self.assertGreater(result["elapsed_seconds"], 1)
+        self.assertGreater(result["sample_count"], 4)
 
     def test_late_recovery_response_cannot_pass(self):
         now = [0.0]

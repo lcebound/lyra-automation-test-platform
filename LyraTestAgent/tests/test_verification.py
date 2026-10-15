@@ -7,6 +7,26 @@ from LyraTestAgent.tools.verification import assess_execution_verification, buil
 
 
 class VerificationTests(unittest.TestCase):
+    def test_compiled_target_module_with_staged_baseline_is_runtime_evidence(self) -> None:
+        evidence = {
+            'build': {'executed':False,'passed':True,'status':'staged_editor_baseline'},
+            'target_module_build': {'executed':True,'passed':True,'module':'TestModule'},
+            'build_scope': {'scope':'target_module_plus_staged_baseline','target_module':'TestModule',
+                            'target_module_passed':True,'staged_baseline_passed':True,'generated_file':'Source/TestModule/Generated.cpp'},
+            'discovery': {'executed':True,'status':'found'},
+            'test': {'executed':True,'passed':True,'status':'passed'},
+        }
+        result = assess_execution_verification(evidence,['windows'])
+        self.assertTrue(result['runtime_verified'])
+        self.assertEqual(result['build_scope'],'target_module_plus_staged_baseline')
+        self.assertFalse(result['mutation_verified'])
+        for key in ('executed','passed'):
+            evidence['target_module_build'][key]=False
+            self.assertFalse(assess_execution_verification(evidence)['runtime_verified'])
+            evidence['target_module_build'][key]=True
+        evidence['build_scope']['staged_baseline_passed']=False
+        self.assertFalse(assess_execution_verification(evidence)['runtime_verified'])
+
     def test_dry_run_is_static_validated_not_completed(self) -> None:
         result = assess_execution_verification(
             {

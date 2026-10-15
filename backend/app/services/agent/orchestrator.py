@@ -15,6 +15,7 @@ from functools import wraps
 from app.database import Database
 from app.services.agent.schemas import AgentResponse, AgentTask, AgentTaskRequest, AgentToolSpec, TestCaseDraft
 from app.services.agent.task_store import AgentTaskStore
+from app.services.telemetry import runtime_metrics
 
 
 PROJECT_CODE_ROOT = Path(__file__).resolve().parents[4]
@@ -71,6 +72,7 @@ class AgentTaskRecord:
     record_version: int = 0
     operation_id: str = ""
     operation_step: int = 0
+    pending_operation: dict[str, Any] = dc_field(default_factory=dict)
     human_review: dict[str, Any] = dc_field(default_factory=lambda: {
         "testspec_reviewed": False,
         "testspec_edited": False,
@@ -104,8 +106,14 @@ class AgentOrchestrator:
             )
             database = Database.for_sqlite(state_db_path)
         self._store = AgentTaskStore(database)
+        from app.services.agent.generation_jobs import AgentGenerationJobs
+
+        self.generation_jobs = AgentGenerationJobs(self, kwargs.get("job_queue"))
         self._record_locks: dict[str, threading.RLock] = {}
-        restored = [self._recover_record(self._record_from_payload(self._latest_payload(value))) for value in self._store.load_all()]
+        restored = [
+            self._record_from_payload(value) if kwargs.get("job_queue") else self._recover_record(self._record_from_payload(self._latest_payload(value)))
+            for value in self._store.load_all()
+        ]
         self._records: dict[str, AgentTaskRecord] = {record.id: record for record in restored}
         self._task_order: list[str] = [record.id for record in restored]
         self._drafts: list[TestCaseDraft] = []
@@ -115,6 +123,7 @@ class AgentOrchestrator:
         return self.generate_testspec(request)
 
     def generate_testspec(self, request: AgentTaskRequest) -> AgentResponse:
+        self._prevalidate_requested_llm(request)
         record = self._create_testspec_record(request)
         return self._generate_testspec_for_record(record, "")
 
@@ -141,6 +150,7 @@ class AgentOrchestrator:
 
     def start_testspec_generation(self, request: AgentTaskRequest) -> AgentResponse:
         """Create a visible task immediately and generate its TestSpec in the background."""
+        self._prevalidate_requested_llm(request)
         record = self._create_testspec_record(request)
         record.status = STATE_TESTSPEC_GENERATING
         record.summary = "已创建生成任务，正在准备检索参考材料。"
@@ -161,6 +171,14 @@ class AgentOrchestrator:
         self._background_threads[record.id] = worker
         worker.start()
         return response
+
+    @staticmethod
+    def _prevalidate_requested_llm(request: AgentTaskRequest) -> None:
+        from LyraTestAgent.tools.llm_client import has_llm_config, validate_llm_config
+
+        config = request.context.get("llm") if isinstance(request.context.get("llm"), dict) else {}
+        if has_llm_config(config) and not config.get("mock_response"):
+            validate_llm_config(config)
 
     def _create_testspec_record(self, request: AgentTaskRequest) -> AgentTaskRecord:
         record = AgentTaskRecord(
@@ -192,6 +210,8 @@ class AgentOrchestrator:
         record = self._records.get(task_id)
         if record is None:
             return None
+        if record.testspec.get("source_case_id"):
+            raise RuntimeError("此规格来自已评审的设计用例。请在测试用例生成中修改源用例并重新批准，再创建新版自动化任务。")
         self._start_operation(record)
         if record.status in {
             STATE_CANCELLED,
@@ -216,6 +236,14 @@ class AgentOrchestrator:
         self._validate_testspec(edited_testspec)
         final_testspec = self._normalize_testspec(edited_testspec)
         self._validate_testspec(final_testspec)
+        if record.testspec.get("source_case_id"):
+            immutable_fields = (
+                "target_behavior", "arrange", "act", "assert", "forbidden_behaviors",
+                "source_case_id", "requirement_refs", "environment", "oracle_contracts",
+                "design_contracts", "requested_platforms", "recommended_runner", "design_version",
+            )
+            if any(final_testspec.get(key) != record.testspec.get(key) for key in immutable_fields):
+                raise RuntimeError("已批准用例的行为与断言不能在实现阶段改写，请修改源用例并重新评审。")
         record.approved_testspec = final_testspec
         record.status = STATE_TESTSPEC_APPROVED
         record.updated_at = self._now()
@@ -241,6 +269,8 @@ class AgentOrchestrator:
             STATE_EXPLORATION_REQUIRED,
             STATE_PLAN_READY,
             STATE_CAPABILITY_GAP,
+            STATE_IMPLEMENTATION_DRAFT,
+            STATE_IMPLEMENTATION_BLOCKED,
         }
         if record.status == STATE_FAILED and record.approved_testspec:
             resumable_states.add(STATE_FAILED)
@@ -259,7 +289,7 @@ class AgentOrchestrator:
             return
         existing = record.context.get("llm") if isinstance(record.context.get("llm"), dict) else {}
         refreshed = dict(existing)
-        for key in ("provider", "model", "base_url", "api_key", "max_generation_attempts"):
+        for key in ("provider", "model", "base_url", "api_key", "max_generation_attempts", "max_exploration_batches", "enable_thinking", "timeout_seconds", "max_tokens", "stream"):
             value = llm_config.get(key)
             if value not in (None, ""):
                 refreshed[key] = value
@@ -282,11 +312,6 @@ class AgentOrchestrator:
         if record.patch_guard.get("status") != "pass":
             raise RuntimeError("PatchGuard 未通过，必须重新生成代码补丁后才能确认。")
 
-        record.status = STATE_PATCH_APPROVED
-        record.human_review["patch_reviewed"] = True
-        record.human_review["patch_approved"] = True
-        record.human_review["review_comments"].extend(review_comments or [])
-        record.updated_at = self._now()
         from LyraTestAgent.tools.execution_workspace import mark_execution_workspace, prepare_execution_workspace
 
         workspace = prepare_execution_workspace(
@@ -295,16 +320,22 @@ class AgentOrchestrator:
             self.new_agent_root / "generated" / "execution_workspaces",
             run_id=f"{record.id}-{uuid.uuid4().hex[:8]}",
         )
+        record.status = STATE_PATCH_APPROVED
+        record.human_review["patch_reviewed"] = True
+        record.human_review["patch_approved"] = True
+        record.human_review["review_comments"].extend(review_comments or [])
+        record.updated_at = self._now()
         record.artifacts["execution_workspace"] = workspace.to_dict()
         record.artifacts["applied_files"] = workspace.applied_files
 
         record.status = STATE_BUILDING
         record.updated_at = self._now()
+        self._trace_step(record, "build", "running", "开始隔离编译。")
         should_build = execute_build or execute_test
         target_module = str(record.approved_testspec.get("target_module") or record.testspec.get("target_module") or "ShooterTestsRuntime")
-        target_module_build = self._run_build(should_build, workspace.config_path, module=target_module)
+        target_module_build = self._run_build(should_build, workspace.config_path, module=target_module, record=record)
         build = (
-            self._run_build(True, workspace.config_path)
+            self._run_build(True, workspace.config_path, record=record)
             if execute_test and target_module_build.get("passed") is True
             else target_module_build
         )
@@ -319,6 +350,7 @@ class AgentOrchestrator:
 
         record.status = STATE_RUNNING_TEST
         record.updated_at = self._now()
+        self._trace_step(record, "automation_test", "running", "检查测试发现与执行结果。")
         if should_build and build.get("passed") is not True:
             discovery = {
                 "executed": False,
@@ -412,6 +444,7 @@ class AgentOrchestrator:
         )
         exhausted_probe_stages = self._record_exploration_probe_results(record)
         verification = self._finalize_quality(record)
+        self._record_execution_stage_metrics(record, final_build, final_discovery, final_test)
         if should_build and final_build.get("passed") is True and record.implementation_plan:
             upgraded_plan = upgrade_plan_evidence(
                 ImplementationPlan.from_dict(record.implementation_plan),
@@ -465,15 +498,21 @@ class AgentOrchestrator:
             record.summary = "代码补丁已生成并应用到隔离工作树，但尚未完成真实 Automation Test 验证。"
         record.updated_at = self._now()
         record.artifacts["report"] = self._write_report(record)
-        draft = self._draft_from_record(record)
-        self._drafts.insert(0, draft)
+        record.artifacts["case_draft_created"] = True
+        config_path = self.new_agent_root / "config" / "lyra_paths.json"
+        if config_path.is_file():
+            from LyraTestAgent.tools.execution_workspace import cleanup_finished_workspaces
+
+            cleanup_config = json.loads(config_path.read_text(encoding="utf-8"))
+            cleanup_finished_workspaces(config_path, keep=max(1, int(cleanup_config.get("execution_keep_completed", 5))))
         return self._response(record, record.summary, self._tool_calls("completed"))
 
-    @_serialized_task_operation
     def cancel_task(self, task_id: str) -> AgentResponse | None:
-        record = self._records.get(task_id)
+        record = self._refresh_record(task_id)
         if record is None:
             return None
+        if record.pending_operation:
+            return self.generation_jobs.cancel(record)
         self._start_operation(record)
         record.status = STATE_CANCELLED
         record.summary = "任务已由用户取消。"
@@ -481,13 +520,29 @@ class AgentOrchestrator:
         return self._response(record, record.summary, [])
 
     def get_task_response(self, task_id: str) -> AgentResponse | None:
-        record = self._records.get(task_id)
+        record = self._refresh_record(task_id)
         if record is None:
             return None
         return self._response(record, record.summary or record.status, [], persist=False)
 
     def list_tasks(self, limit: int = 20) -> list[AgentTask]:
+        for payload in self._store.load_all():
+            self._refresh_record(str(payload["id"]))
+        self._task_order = sorted(self._records, key=lambda task_id: self._records[task_id].updated_at, reverse=True)
         return [self._task(self._records[task_id]) for task_id in self._task_order[:limit] if task_id in self._records]
+
+    def _refresh_record(self, task_id: str) -> AgentTaskRecord | None:
+        cached = self._records.get(task_id)
+        if task_id in self.generation_jobs.runtime or task_id in self._background_threads:
+            return cached
+        payload = self._store.load(task_id)
+        if payload is None:
+            return cached
+        record = self._record_from_payload(payload)
+        if cached and cached.record_version == record.record_version:
+            record.context["llm"] = cached.context.get("llm", record.context.get("llm", {}))
+        self._records[task_id] = record
+        return record
 
     def list_tools(self) -> list[AgentToolSpec]:
         return [
@@ -501,13 +556,30 @@ class AgentOrchestrator:
         ]
 
     def list_case_drafts(self, limit: int = 20) -> list[dict[str, Any]]:
+        self._refresh_case_drafts()
         return [self._dump_model(draft) for draft in self._drafts[:limit]]
 
     def get_case_draft(self, draft_id: str) -> TestCaseDraft | None:
+        self._refresh_case_drafts()
         for draft in self._drafts:
             if draft.id == draft_id:
                 return draft
         return None
+
+    def _refresh_case_drafts(self) -> None:
+        drafts: list[TestCaseDraft] = []
+        for payload in self._store.load_all():
+            record = self._record_from_payload(payload)
+            if not record.artifacts.get("case_draft_created") and not (
+                record.patch and record.execution and record.human_review.get("patch_reviewed")
+            ):
+                continue
+            draft = self._draft_from_record(record)
+            if record.artifacts.get("catalog_case_id"):
+                draft.status = "promoted"
+                draft.updated_at = record.artifacts.get("catalog_promoted_at", record.updated_at)
+            drafts.append(draft)
+        self._drafts = drafts
 
     def promote_case_draft(self, draft_id: str) -> dict[str, Any] | None:
         draft = self.get_case_draft(draft_id)
@@ -516,13 +588,29 @@ class AgentOrchestrator:
         if draft.status != "ready":
             return {
                 "promoted": False,
-                "reason": "只有通过编译、Automation 发现和占位检查的 ready 草稿才能入库。",
+                "reason": "只有通过静态检查、真实编译、测试发现和全部目标平台执行的草稿才能入库。",
                 "draft": self._dump_model(draft),
             }
-        catalog_case = self._promote_draft_to_catalog(draft)
-        draft.status = "promoted"
-        draft.updated_at = self._now()
-        return {"promoted": True, "draft": self._dump_model(draft), "test_case": catalog_case}
+        with self._task_lock(draft.source_task_id):
+            record = self._refresh_record(draft.source_task_id)
+            if record is None:
+                return None
+            if record.pending_operation or not self._ready_for_catalog(record):
+                return {"promoted": False, "reason": "任务正在更新或执行证据不足，请等待当前版本验证完成。"}
+            try:
+                self.generation_jobs._validate_source(record)
+            except ValueError as exc:
+                return {"promoted": False, "reason": str(exc)}
+            catalog_case = self._promote_draft_to_catalog(draft)
+            if catalog_case is None:
+                return {"promoted": False, "reason": "用例库服务不可用，草稿已保留。"}
+            draft.status = "promoted"
+            draft.updated_at = self._now()
+            record.artifacts["catalog_case_id"] = catalog_case.get("id", draft.id)
+            record.artifacts["catalog_promoted_at"] = draft.updated_at
+            record.updated_at = draft.updated_at
+            self._response(record, record.summary, [])
+            return {"promoted": True, "draft": self._dump_model(draft), "test_case": catalog_case}
 
     def _generate_testspec_for_record(
         self,
@@ -614,7 +702,7 @@ class AgentOrchestrator:
                 raise MvpError("没有找到相关 Lyra 源码符号，拒绝生成缺少依据的测试规格。")
             self._trace_step(record, "search_related_sources", "completed", f"获得 {len(related_sources)} 个源码符号参考。")
 
-            llm_config = record.context.get("llm") if isinstance(record.context.get("llm"), dict) else {}
+            llm_config = self.generation_jobs.llm_config(record)
             self._trace_step(record, "build_planner_context", "active", "正在整理精简的规划上下文。")
             planner_context = build_testspec_context(
                 user_request=request_text,
@@ -773,6 +861,7 @@ class AgentOrchestrator:
         return merged
 
     def _generate_patch_for_record(self, record: AgentTaskRecord, user_feedback: str) -> AgentResponse:
+        self._invalidate_execution_evidence(record)
         record.status = STATE_EVIDENCE_PLANNING
         record.updated_at = self._now()
         try:
@@ -804,6 +893,7 @@ class AgentOrchestrator:
                 promote_plan_with_bindings,
             )
             from LyraTestAgent.tools.patch_guard import patch_guard
+            from LyraTestAgent.tools.capability_assets import retrieve_capability_assets
             from LyraTestAgent.tools.symbol_lookup import augment_sources_for_testspec
             from LyraTestAgent.tools.test_retriever import retrieve_similar_tests
             from LyraTestAgent.tools.testspec import TestSpec
@@ -826,6 +916,11 @@ class AgentOrchestrator:
                 record.grounding.get("similar_tests", []),
                 limit=8,
             )
+            capability_asset_search = retrieve_capability_assets(
+                self._testspec_retrieval_query(testspec.to_dict(), record.target_platforms),
+                project_root, methods_index,
+            )
+            record.grounding["capability_assets"] = capability_asset_search
             self._trace_step(
                 record,
                 "refresh_generation_grounding",
@@ -855,8 +950,9 @@ class AgentOrchestrator:
                 project_root,
                 record.grounding.get("similar_tests", []),
                 related_sources,
+                capability_asset_search,
             )
-            llm_config = record.context.get("llm") if isinstance(record.context.get("llm"), dict) else {}
+            llm_config = self.generation_jobs.llm_config(record)
             exploration_dir = self.new_agent_root / "generated" / "exploration" / record.id
             if plan_object.mode == EXPLORATORY_MODE and plan_object.planning_status != PLAN_CAPABILITY_GAP:
                 previous_exploration = (
@@ -897,10 +993,12 @@ class AgentOrchestrator:
                 return self._response(record, record.summary, self._tool_calls("pending", until="cqtest_generator"))
             if needs_synthesis and has_llm_config(llm_config):
                 record.status = STATE_EXPLORING if plan_object.mode == EXPLORATORY_MODE else STATE_CODE_GENERATING
-                candidate_dir = self.new_agent_root / "generated" / "candidates" / record.id
+                candidate_dir = self.new_agent_root / "generated" / "candidates" / record.id / uuid.uuid4().hex
                 record.artifacts["llm_candidates"] = str(candidate_dir)
                 batches = pending_exploration_batches(plan_object) if plan_object.mode == EXPLORATORY_MODE else []
                 attempts = batches or [{"batch_id": ""}]
+                batch_limit = max(1, min(3, int(llm_config.get("max_exploration_batches") or 2)))
+                attempts = attempts[:batch_limit]
                 generated = None
                 llm_spec = None
                 last_generation_error: CqTestGenerationError | None = None
@@ -912,8 +1010,6 @@ class AgentOrchestrator:
                         record.implementation_plan = implementation_plan
                         record.artifacts["exploration"] = persist_exploration(plan_object, exploration_dir)
                     attempt_config = dict(llm_config)
-                    if batch_id:
-                        attempt_config["max_generation_attempts"] = 1
                     try:
                         generated, llm_spec = generate_cqtest_with_llm(
                             testspec=testspec,
@@ -926,6 +1022,8 @@ class AgentOrchestrator:
                         )
                     except CqTestGenerationError as exc:
                         last_generation_error = exc
+                        if exc.code == "llm_transport_exhausted":
+                            raise
                         if not batch_id:
                             raise
                         plan_object = finish_exploration_batch(
@@ -1005,13 +1103,19 @@ class AgentOrchestrator:
                 "已根据 ImplementationSpec 生成 CQTest 候选补丁。",
                 {"test_file": generated.test_file},
             )
-            patch_dir = self.new_agent_root / "generated" / "patches"
-            patch_dir.mkdir(parents=True, exist_ok=True)
-            patch_path = patch_dir / f"{self._safe_name(testspec.test_name)}.patch"
-            patch_path.write_text(generated.patch, encoding="utf-8")
+            patch_path = self._save_patch_artifact(record, testspec.test_name, generated.patch)
             guard = patch_guard(generated.patch, dependency_fix=False)
             record.patch = generated.patch
             record.patch_guard = self._patch_guard_review(guard)
+            for platform in self._normalize_platforms(record.target_platforms):
+                runtime_metrics.increment(
+                    "lyra_case_pipeline_stage_total", stage="generated", platform=platform,
+                    outcome="passed" if bool(generated.patch) else "failed",
+                )
+                runtime_metrics.increment(
+                    "lyra_case_pipeline_stage_total", stage="static", platform=platform,
+                    outcome="passed" if record.patch_guard.get("status") == "pass" else "failed",
+                )
             record.modified_files = list(guard.get("modified_files") or [])
             record.quality = _quality_gate(testspec, generated.patch, implementation_plan.get("implementation_spec"))
             record.artifacts.update({"patch": str(patch_path), "test_file": generated.test_file})
@@ -1053,6 +1157,18 @@ class AgentOrchestrator:
                 }
             self._trace_step(record, "failed", "failed", str(exc), generation_failure)
             plan_mode = str(record.implementation_plan.get("mode") or "")
+            if generation_failure.get("code") == "llm_transport_exhausted" and (
+                generation_failure.get("diagnostics") or {}
+            ).get("retryable"):
+                record.status = STATE_EXPLORATION_REQUIRED if plan_mode == "exploratory_implementation" else STATE_PLAN_READY
+                record.summary = "模型连接失败；已保存尝试记录，可从当前计划重试代码生成。"
+                record.updated_at = self._now()
+                return self._response(record, record.summary, self._tool_calls("pending", until="cqtest_generator"))
+            if generation_failure.get("code") == "llm_transport_exhausted":
+                record.status = STATE_FAILED
+                record.summary = "模型请求未被服务端接受；已保存错误记录，请修正配置后重新生成。"
+                record.updated_at = self._now()
+                return self._response(record, record.summary, self._tool_calls("failed", until="cqtest_generator"))
             if plan_mode == "exploratory_implementation":
                 from LyraTestAgent.tools.exploration import (
                     exploration_budget_exhausted,
@@ -1087,6 +1203,28 @@ class AgentOrchestrator:
             record.updated_at = self._now()
             return self._response(record, record.summary, self._tool_calls("failed"))
 
+    def _save_patch_artifact(self, record: AgentTaskRecord, test_name: str, patch: str) -> Path:
+        self.generation_jobs.check(record)
+        directory = self.new_agent_root / "generated" / "patches" / record.id / record.operation_id
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{self._safe_name(test_name)}.patch"
+        path.write_text(patch, encoding="utf-8")
+        return path
+
+    @staticmethod
+    def _invalidate_execution_evidence(record: AgentTaskRecord) -> None:
+        if record.execution:
+            record.artifacts.setdefault("execution_history", []).append({
+                "patch": record.artifacts.get("patch"), "execution": record.execution,
+                "execution_workspace": record.artifacts.get("execution_workspace"),
+            })
+        record.execution = {}
+        record.patch_guard = {}
+        record.quality.pop("verification", None)
+        record.artifacts.pop("case_draft_created", None)
+        record.human_review["patch_reviewed"] = False
+        record.human_review["patch_approved"] = False
+
     def _normalize_testspec(self, value: dict[str, Any]) -> dict[str, Any]:
         result = {
             "test_name": str(value.get("test_name") or "Lyra.Generated.Test"),
@@ -1112,6 +1250,9 @@ class AgentOrchestrator:
             "oracle_contracts": [
                 dict(item) for item in value.get("oracle_contracts", []) if isinstance(item, dict)
             ] if isinstance(value.get("oracle_contracts"), list) else [],
+            "design_contracts": [
+                dict(item) for item in value.get("design_contracts", []) if isinstance(item, dict)
+            ] if isinstance(value.get("design_contracts"), list) else [],
             "requested_platforms": self._string_list(value.get("requested_platforms")),
             "recommended_runner": str(value.get("recommended_runner") or ""),
             "design_version": int(value.get("design_version") or 0),
@@ -1210,10 +1351,16 @@ class AgentOrchestrator:
             if not self._string_list(field_value):
                 errors.append(f"{label}至少需要 1 条。")
 
-        if not imported_design and not self._string_list(value.get("similar_tests")):
-            errors.append("至少需要 1 个参考测试。")
         if not imported_design and not self._string_list(value.get("related_source_files") or value.get("related_sources")):
             errors.append("至少需要 1 个相关源码文件。")
+        if value.get("design_contracts"):
+            from LyraTestAgent.tools.implementation_spec import design_contracts_for_testspec
+            from LyraTestAgent.tools.testspec import TestSpec
+
+            try:
+                design_contracts_for_testspec(TestSpec.from_dict(value))
+            except ValueError as exc:
+                errors.append(str(exc))
 
         if errors:
             raise RuntimeError("测试规格未通过校验：" + " ".join(errors))
@@ -1245,6 +1392,7 @@ class AgentOrchestrator:
         execute: bool,
         config_path: Path | None = None,
         module: str | None = None,
+        record: AgentTaskRecord | None = None,
     ) -> dict[str, Any]:
         import sys
 
@@ -1252,13 +1400,18 @@ class AgentOrchestrator:
             sys.path.insert(0, str(self.workspace_root))
         from LyraTestAgent.tools.ue_build import run_unreal_build
 
-        return dict(
+        timeout = self.generation_jobs.remaining_timeout(record, 3600) if record else 3600
+        result = dict(
             run_unreal_build(
                 config_path or self.new_agent_root / "config" / "lyra_paths.json",
                 execute=execute,
                 module=module,
+                timeout_seconds=timeout,
             )
         )
+        if record:
+            self.generation_jobs.check(record)
+        return result
 
     def _run_test(self, record: AgentTaskRecord, execute: bool, config_path: Path | None = None) -> dict[str, Any]:
         import sys
@@ -1267,7 +1420,8 @@ class AgentOrchestrator:
             sys.path.insert(0, str(self.workspace_root))
         from LyraTestAgent.tools.ue_test_runner import run_automation_test
 
-        return dict(
+        timeout = self.generation_jobs.remaining_timeout(record, 1800)
+        result = dict(
             run_automation_test(
                 config_path or self.new_agent_root / "config" / "lyra_paths.json",
                 str(record.approved_testspec.get("test_name") or record.testspec.get("test_name")),
@@ -1275,8 +1429,11 @@ class AgentOrchestrator:
                 patch_text=record.patch,
                 similar_tests=record.grounding.get("similar_tests", []),
                 execute_required_runner=True,
+                timeout_seconds=timeout,
             )
         )
+        self.generation_jobs.check(record)
+        return result
 
     def _run_discovery(self, record: AgentTaskRecord, execute: bool, config_path: Path | None = None) -> dict[str, Any]:
         import sys
@@ -1285,14 +1442,18 @@ class AgentOrchestrator:
             sys.path.insert(0, str(self.workspace_root))
         from LyraTestAgent.tools.ue_test_runner import run_automation_discovery
 
-        return dict(
+        timeout = self.generation_jobs.remaining_timeout(record, 600)
+        result = dict(
             run_automation_discovery(
                 config_path or self.new_agent_root / "config" / "lyra_paths.json",
                 str(record.approved_testspec.get("test_name") or record.testspec.get("test_name")),
                 execute=execute,
                 patch_text=record.patch,
+                timeout_seconds=timeout,
             )
         )
+        self.generation_jobs.check(record)
+        return result
 
     def _repair_failed_execution(
         self,
@@ -1332,8 +1493,7 @@ class AgentOrchestrator:
             if guard.get("status") != "pass":
                 rounds.append({"round": round_number, "log": str(log_path), "guard": guard, "passed": False})
                 break
-            patch_path = self.new_agent_root / "generated" / "patches" / f"{self._safe_name(record.id)}.repair{round_number}.patch"
-            patch_path.write_text(current_patch, encoding="utf-8")
+            patch_path = self._save_patch_artifact(record, f"repair{round_number}", current_patch)
             repaired_path = str(patch_path)
             workspace = prepare_execution_workspace(
                 self.new_agent_root / "config" / "lyra_paths.json",
@@ -1343,8 +1503,8 @@ class AgentOrchestrator:
             )
             record.patch = current_patch
             target_module = str(record.approved_testspec.get("target_module") or record.testspec.get("target_module") or "ShooterTestsRuntime")
-            target_build = self._run_build(True, workspace.config_path, module=target_module)
-            build = self._run_build(True, workspace.config_path) if execute_test and target_build.get("passed") is True else target_build
+            target_build = self._run_build(True, workspace.config_path, module=target_module, record=record)
+            build = self._run_build(True, workspace.config_path, record=record) if execute_test and target_build.get("passed") is True else target_build
             from LyraTestAgent.tools.ue_build import assess_build_scope
 
             build_scope = assess_build_scope(
@@ -1465,7 +1625,7 @@ class AgentOrchestrator:
         tags = ["agent-generated", "cqtest", "generated"]
         tags.extend(f"{platform}-unverified" for platform in unverified_platforms)
         return TestCaseDraft(
-            id=self._case_id_from_name(name),
+            id=self._case_id_from_name(name) + "." + record.id[:8],
             name=name,
             framework="cqtest",
             suite=self._suite_from_automation_path(automation_path),
@@ -1494,10 +1654,12 @@ class AgentOrchestrator:
                 },
             },
             source_task_id=record.id,
+            created_at=record.created_at,
+            updated_at=record.updated_at,
         )
 
     def _draft_status(self, record: AgentTaskRecord) -> str:
-        return "ready" if self._ready_for_catalog(record) else "implementation_required"
+        return "ready" if record.human_review.get("patch_approved") and self._ready_for_catalog(record) else "implementation_required"
 
     def _ready_for_catalog(self, record: AgentTaskRecord) -> bool:
         build = record.execution.get("build", {})
@@ -1521,6 +1683,24 @@ class AgentOrchestrator:
 
         return assess_execution_verification(record.execution, record.target_platforms or ["windows"])
 
+    def refresh_execution_verification(self, task_id: str) -> AgentResponse | None:
+        """Reassess saved real execution evidence after verification rule updates."""
+        with self._task_lock(task_id):
+            record = self._refresh_record(task_id)
+            if record is None:
+                return None
+            if record.pending_operation or record.status in {STATE_BUILDING, STATE_RUNNING_TEST}:
+                raise RuntimeError("运行中的任务不能重算执行验证。")
+            previous = record.status
+            verification = self._finalize_quality(record)
+            if verification["runtime_verified"] and previous == STATE_COMPLETED_UNVERIFIED:
+                record.status = STATE_COMPLETED
+                record.summary = "生成测试模块已在隔离工作树编译，Automation 发现和目标测试执行通过。"
+            self._trace_step(record, "execution_verification_reassessed", "completed",
+                "按实际编译范围重新核对已保存执行证据。", {"previous_status": previous, "verification": verification})
+            record.artifacts["report"] = self._write_report(record)
+            return self._response(record, record.summary, [])
+
     def _finalize_quality(self, record: AgentTaskRecord) -> dict[str, Any]:
         verification = self._verification(record)
         record.execution["verification"] = verification
@@ -1535,6 +1715,27 @@ class AgentOrchestrator:
             issues.append("执行验证：尚未通过 mutation 验证，不能证明测试能捕获目标回归。")
         record.quality["issues"] = list(dict.fromkeys(issues))
         return verification
+
+    @staticmethod
+    def _record_execution_stage_metrics(
+        record: AgentTaskRecord,
+        build: dict[str, Any],
+        discovery: dict[str, Any],
+        test: dict[str, Any],
+    ) -> None:
+        command = build.get("command") or []
+        raw_platform = str(command[2]).lower() if isinstance(command, list) and len(command) > 2 else ""
+        platform = "windows" if "win" in raw_platform else "android" if "android" in raw_platform else "unknown"
+        outcomes = {
+            "build": "skipped" if build.get("executed") is not True else "passed" if build.get("passed") is True else "failed",
+            "discovery": "skipped" if discovery.get("executed") is not True else "passed" if discovery.get("status") == "found" else "failed",
+            "runtime": "skipped" if test.get("executed") is not True else "passed" if test.get("passed") is True else "failed",
+        }
+        record.quality["pipeline_stage_outcomes"] = {"platform": platform, **outcomes}
+        for stage, outcome in outcomes.items():
+            runtime_metrics.increment(
+                "lyra_case_pipeline_stage_total", stage=stage, platform=platform, outcome=outcome,
+            )
 
     def _record_exploration_probe_results(self, record: AgentTaskRecord) -> set[str]:
         if not record.implementation_plan or not isinstance(record.implementation_plan.get("exploration"), dict):
@@ -1673,11 +1874,13 @@ class AgentOrchestrator:
         persist: bool = True,
     ) -> AgentResponse:
         if persist:
+            self.generation_jobs.check(record)
             record.record_version = self._store.save(
                 record.id,
                 record.updated_at,
                 self._persistable_record(record),
                 expected_version=record.record_version,
+                queue_lease=self.generation_jobs.lease(record),
             )
         truthful_calls = self._truthful_tool_calls(record, tool_calls)
         return AgentResponse(task=self._task(record), message=message, plan=self._plan(record), tool_calls=truthful_calls)
@@ -1823,6 +2026,10 @@ class AgentOrchestrator:
             updated_at=record.updated_at,
             summary=record.summary,
             result={
+                "generation_policy": dict(record.context.get("generation_policy") or {}),
+                "implementation_profile": dict((record.context.get("test_design") or {}).get("implementation_profile") or {}),
+                "source_design": dict(record.context.get("test_design") or {}),
+                "pending_operation": {key: value for key, value in record.pending_operation.items() if key != "arguments"},
                 "testspec": record.testspec,
                 "approved_testspec": record.approved_testspec,
                 "grounding": record.grounding,
@@ -1915,6 +2122,7 @@ class AgentOrchestrator:
         summary: str,
         data: dict[str, Any] | None = None,
     ) -> None:
+        self.generation_jobs.check(record)
         record.operation_step += 1
         trace = {
             "name": name,
@@ -1937,12 +2145,14 @@ class AgentOrchestrator:
             status=status,
             idempotency_key=idempotency_key,
             payload=self._persistable_record(record),
+            queue_lease=self.generation_jobs.lease(record),
         )
         record.record_version = self._store.save(
             record.id,
             record.updated_at,
             self._persistable_record(record),
             expected_version=record.record_version,
+            queue_lease=self.generation_jobs.lease(record),
         )
 
     def _task_lock(self, task_id: str) -> threading.RLock:
@@ -1950,6 +2160,9 @@ class AgentOrchestrator:
 
     @staticmethod
     def _start_operation(record: AgentTaskRecord) -> None:
+        if record.pending_operation:
+            record.operation_id = str(record.pending_operation["operation_id"])
+            return
         record.operation_id = str(uuid.uuid4())
         record.operation_step = 0
 

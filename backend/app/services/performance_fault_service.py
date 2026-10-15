@@ -13,7 +13,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from app.database import Database
-from app.services.execution_queue import ExecutionContext, PersistentExecutionQueue
+from app.services.execution_queue import ExecutionContext, ExecutionCancelled, PersistentExecutionQueue
+from app.services.fault_workload import require_workload_capability, validate_workload_receipt
+from app.services.fault_execution_report import build_fault_execution_report
 from app.services.performance_faults import (
     DETECTOR_VERSION,
     DetectorConfig,
@@ -177,6 +179,9 @@ class PerformanceFaultService:
         self._write_json(artifact_dir / "plan.json", plan.model_dump())
         self._update_run(run_id, status="running", started_at=self._now(), error="")
         ground_truth: list[GroundTruthInterval] = []
+        fault_receipts: dict[str, dict] = {}
+        execution_error: Exception | None = None
+        cleanup_errors: list[str] = []
         observation_started = False
         runtime_handle: PerformanceFaultRuntimeHandle | None = None
         gate: dict[str, Any] = {"status": "not_started"}
@@ -230,6 +235,8 @@ class PerformanceFaultService:
             capabilities = self.bridge.query_performance_fault(run["device_id"])
             self._update_run(run_id, capabilities=json.dumps(capabilities, ensure_ascii=False))
             runtime_capabilities = capabilities.get("capabilities", {})
+            for fault in plan.faults:
+                require_workload_capability(fault.model_dump(), runtime_capabilities)
             unavailable = [fault.type for fault in plan.faults if runtime_capabilities.get(fault.type) is False]
             if unavailable:
                 experiment_validity = "inconclusive"
@@ -298,10 +305,13 @@ class PerformanceFaultService:
                     jitter_after_warmup = max(0.0, fault.planned_start_seconds - plan.warmup_seconds)
                     self._wait_until(schedule_origin + jitter_after_warmup, context)
                     request_id, started = self.bridge.start_performance_fault(run["device_id"], fault.model_dump())
+                    fault_receipts[fault.id] = {"started": started}
                     finished = self.bridge.wait_performance_fault_finished(
-                        run["device_id"], request_id, fault.duration_seconds + 10
+                        run["device_id"], request_id, fault.duration_seconds + fault.stop_timeout_seconds + 5
                     )
+                    fault_receipts[fault.id]["finished"] = finished
                     status = "completed" if finished.get("event") == "performance_fault_stopped" else "failed"
+                    evidence = finished.get("workload_evidence") or {}
                     ground_truth.append(GroundTruthInterval(
                         fault_id=fault.id,
                         type=fault.type,
@@ -310,9 +320,15 @@ class PerformanceFaultService:
                         actual_intensity=float(started.get("actual_intensity", fault.intensity)),
                         status=status,
                         detail=str(finished.get("detail", "")),
+                        workload_evidence=evidence,
                     ))
                     if status != "completed":
                         raise RuntimeError(f"Fault {fault.id} failed: {finished.get('detail') or finished}")
+                    try:
+                        validate_workload_receipt(fault.model_dump(), finished)
+                    except RuntimeError:
+                        ground_truth[-1].status = "failed"
+                        raise
                 final_offset = max(
                     (fault.planned_start_seconds - plan.warmup_seconds + fault.duration_seconds for fault in plan.faults),
                     default=0.0,
@@ -328,30 +344,53 @@ class PerformanceFaultService:
                         raise RuntimeError(f"Performance scenario replay failed: {replay_finished}")
                     replay_result.update(status="completed", finished_event=replay_finished)
         except Exception as exc:
-            self._update_run(
-                run_id,
-                status="failed",
-                error=f"{type(exc).__name__}: {exc}",
-                finished_at=self._now(),
-            )
-            raise
+            execution_error = exc
         finally:
+            self._update_run(run_id, status="recovering")
             if observation_started:
                 try:
-                    self.bridge.stop_performance_fault(run["device_id"], timeout_seconds=3)
-                except Exception:
-                    pass
+                    cleanup = self.bridge.stop_performance_fault(run["device_id"], timeout_seconds=max(
+                        (fault.stop_timeout_seconds + 2 for fault in plan.faults), default=7))
+                    if cleanup.get("event") == "performance_fault_failed" and cleanup.get("restoration_verified") is not True:
+                        cleanup_errors.append(str(cleanup.get("detail") or "fault stop failed"))
+                    cleanup_fault_id = cleanup.get("fault_id")
+                    if cleanup_fault_id in fault_receipts:
+                        fault_receipts[cleanup_fault_id]["cleanup"] = cleanup
+                        fault_receipts[cleanup_fault_id].setdefault("finished", cleanup)
+                except Exception as exc:
+                    cleanup_errors.append(f"fault stop: {type(exc).__name__}: {exc}")
                 try:
                     self.bridge.end_observation_window(run["device_id"], run["session_id"])
-                except Exception:
-                    pass
+                except Exception as exc:
+                    cleanup_errors.append(f"observation stop: {type(exc).__name__}: {exc}")
             if runtime_handle is not None and self.runtime is not None:
                 # EndCollectionWindow queues its final HTTP batch on the UE reporter.
                 # Give that bounded flush a chance to leave the process before teardown.
                 time.sleep(0.5)
-                self.runtime.stop(runtime_handle)
+                try:
+                    self.runtime.stop(runtime_handle)
+                except Exception as exc:
+                    cleanup_errors.append(f"runtime stop: {type(exc).__name__}: {exc}")
             self._write_jsonl(artifact_dir / "ground_truth.jsonl", ground_truth)
             self._write_json(artifact_dir / "scenario_result.json", replay_result)
+            self._write_json(artifact_dir / "fault_receipts.json", fault_receipts)
+            self._write_json(artifact_dir / "cleanup.json", {"status": "unconfirmed" if cleanup_errors else "completed",
+                                                            "errors": cleanup_errors})
+        if cleanup_errors and execution_error is None:
+            execution_error = RuntimeError("Cleanup unconfirmed: " + "; ".join(cleanup_errors))
+        if execution_error is not None:
+            fault_reports = [build_fault_execution_report(fault.model_dump(),
+                fault_receipts.get(fault.id, {}).get("started", {}),
+                fault_receipts.get(fault.id, {}).get("finished", {}), comparable=False,
+                cleanup=fault_receipts.get(fault.id, {}).get("cleanup")) for fault in plan.faults]
+            failure_report = {"run_id": run_id, "fault_reports": fault_reports,
+                              "experiment_validity": "inconclusive", "cleanup_errors": cleanup_errors,
+                              "error": f"{type(execution_error).__name__}: {execution_error}"}
+            self._write_json(artifact_dir / "fault_execution_reports.json", fault_reports)
+            self._write_json(artifact_dir / "report.json", failure_report)
+            self._update_run(run_id, status="cancelled" if isinstance(execution_error, ExecutionCancelled) else "failed", error=failure_report["error"],
+                             evaluation=json.dumps(failure_report, ensure_ascii=False), finished_at=self._now())
+            raise execution_error
         telemetry = self.ingest.telemetry_for_session(run["session_id"], wait_for_final_seconds=10)
         resources = (
             self.ingest.resource_telemetry_for_session(run["session_id"])
@@ -413,6 +452,34 @@ class PerformanceFaultService:
         }
         self._write_json(artifact_dir / "detector_manifest.json", detector_manifest)
         self._write_json(artifact_dir / "detections.json", [item.model_dump() for item in detections])
+        unsupported_diagnosis = []
+        if any(fault.type == "memory_bandwidth" for fault in plan.faults):
+            unsupported_diagnosis.append("memory_bandwidth_has_no_independent_detector")
+        if any(fault.type == "memory_churn" for fault in plan.faults) and not any(
+            point.allocation_rate is not None and point.free_rate is not None for point in resources
+        ):
+            unsupported_diagnosis.append("allocator_rates_unavailable_for_churn_diagnosis")
+        diagnosis_validity = "inconclusive" if unsupported_diagnosis else experiment_validity
+        detector_manifest.update(diagnosis_validity=diagnosis_validity, diagnosis_reasons=unsupported_diagnosis)
+        self._write_json(artifact_dir / "detector_manifest.json", detector_manifest)
+        fault_reports = []
+        for fault in plan.faults:
+            receipt = fault_receipts.get(fault.id, {})
+            started, finished = receipt.get("started", {}), receipt.get("finished", {})
+            baseline_frames = baseline_resources = None
+            basis = "pre_fault_window"
+            if reference_anchor_ns and current_anchor_ns and started.get("actual_start_ns"):
+                reference_start = reference_anchor_ns + int(started["actual_start_ns"]) - current_anchor_ns
+                reference_end = reference_start + int(float((finished.get("workload_evidence") or {}).get(
+                    "elapsed_seconds", fault.duration_seconds)) * 1e9)
+                baseline_frames = [point for point in reference_telemetry if reference_start <= point.timestamp_ns <= reference_end]
+                baseline_resources = [point for point in reference_resources if reference_start <= point.timestamp_ns <= reference_end]
+                basis = "control_run_time_aligned"
+            fault_reports.append(build_fault_execution_report(fault.model_dump(), started, finished,
+                frames=telemetry, resources=resources, baseline_frames=baseline_frames,
+                baseline_resources=baseline_resources, comparable=experiment_validity == "valid", comparison_basis=basis,
+                cleanup=receipt.get("cleanup")))
+        self._write_json(artifact_dir / "fault_execution_reports.json", fault_reports)
         evaluation = evaluate_detections(ground_truth, detections, plan.total_duration_seconds)
         evaluation_payload = {
             **evaluation.model_dump(),
@@ -421,9 +488,19 @@ class PerformanceFaultService:
                 else "calibration_control" if plan.control
                 else "fault_detection_evaluation"
             ),
-            "experiment_validity": experiment_validity,
+            "experiment_validity": diagnosis_validity,  # legacy grading gate
+            "environment_validity": experiment_validity,
+            "diagnosis_validity": diagnosis_validity,
+            "diagnosis_reasons": unsupported_diagnosis,
+            "fault_reports": fault_reports,
             "validity_reasons": validity_reasons,
             "environment": environment,
+            "injection_evidence": [
+                {"fault_id": item.fault_id,
+                 "requested": next((fault.model_dump() for fault in plan.faults if fault.id == item.fault_id), {}),
+                 "actual": item.workload_evidence}
+                for item in ground_truth
+            ],
         }
         self._write_json(artifact_dir / "evaluation.json", evaluation_payload)
         report = {
@@ -441,12 +518,21 @@ class PerformanceFaultService:
             "threshold_config_hash": detector_config.digest(),
             "baseline": detector.last_metadata,
             "online_baseline_gate": gate,
-            "experiment_validity": experiment_validity,
+            "experiment_validity": diagnosis_validity,
+            "environment_validity": experiment_validity,
+            "diagnosis_validity": diagnosis_validity,
+            "fault_reports": fault_reports,
             "validity_reasons": validity_reasons,
             "environment": environment,
             "telemetry_points": len(telemetry),
             "resource_points": len(resources),
             "detection_count": len(detections),
+            "injection_evidence": [
+                {"fault_id": item.fault_id,
+                 "requested": next((fault.model_dump() for fault in plan.faults if fault.id == item.fault_id), {}),
+                 "actual": item.workload_evidence}
+                for item in ground_truth
+            ],
             "evaluation": evaluation_payload,
         }
         self._write_json(artifact_dir / "report.json", report)

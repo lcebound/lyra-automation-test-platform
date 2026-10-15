@@ -18,7 +18,6 @@ if (-not (Test-Path -LiteralPath $python)) {
 }
 
 . (Join-Path $root 'scripts\ensure_mysql.ps1') -Root $root -SkipLocalContainer:$RemoteDatabase
-$env:CI_WEBHOOK_SECRET = '12345678'
 if ($Production) {
     . (Join-Path $root 'scripts\production_preflight.ps1')
     Test-LyraProductionConfiguration -Role Worker -WorkerCount $WorkerCount

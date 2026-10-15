@@ -163,10 +163,20 @@ def assess_execution_verification(
     discovery = execution.get("discovery") if isinstance(execution.get("discovery"), dict) else {}
     test = execution.get("test") if isinstance(execution.get("test"), dict) else {}
     mutation = execution.get("mutation") if isinstance(execution.get("mutation"), dict) else {}
+    module_build = execution.get("target_module_build") if isinstance(execution.get("target_module_build"), dict) else {}
+    scope = execution.get("build_scope") if isinstance(execution.get("build_scope"), dict) else {}
+    scoped_build = (
+        build.get("status") == "staged_editor_baseline" and build.get("passed") is True
+        and module_build.get("executed") is True and module_build.get("passed") is True
+        and scope.get("scope") == "target_module_plus_staged_baseline"
+        and scope.get("target_module_passed") is True and scope.get("staged_baseline_passed") is True
+        and bool(scope.get("target_module")) and module_build.get("module") == scope.get("target_module")
+        and bool(scope.get("generated_file"))
+    )
 
     level = "static_validated"
     blockers: list[str] = []
-    if build.get("executed") is not True:
+    if build.get("executed") is not True and not scoped_build:
         blockers.append("未执行隔离工作树编译。")
     elif build.get("passed") is not True:
         blockers.append("隔离工作树编译未通过。")
@@ -196,6 +206,7 @@ def assess_execution_verification(
     unverified = [platform for platform in requested if platform not in verified]
     return {
         "level": level,
+        "build_scope": "target_module_plus_staged_baseline" if scoped_build else "full_build" if build.get("executed") is True else "not_built",
         "runtime_verified": level in {"runtime_verified", "mutation_verified"},
         "mutation_verified": level == "mutation_verified",
         "requested_platforms": requested,

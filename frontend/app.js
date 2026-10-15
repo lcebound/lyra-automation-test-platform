@@ -111,17 +111,8 @@ const els = {
   addWaitActionBtn: document.querySelector("#addWaitActionBtn"),
   addCheckpointActionBtn: document.querySelector("#addCheckpointActionBtn"),
   saveTimelineBtn: document.querySelector("#saveTimelineBtn"),
-  agentForm: document.querySelector("#agentForm"),
-  agentMessageInput: document.querySelector("#agentMessageInput"),
-  agentPlatformInput: document.querySelector("#agentPlatformInput"),
-  agentConfigBtn: document.querySelector("#agentConfigBtn"),
-  agentConfigPanel: document.querySelector("#agentConfigPanel"),
-  agentApiKeyInput: document.querySelector("#agentApiKeyInput"),
-  agentModelInput: document.querySelector("#agentModelInput"),
-  agentBaseUrlInput: document.querySelector("#agentBaseUrlInput"),
-  agentProviderInput: document.querySelector("#agentProviderInput"),
-  agentConfigStatus: document.querySelector("#agentConfigStatus"),
-  agentGenerateBtn: document.querySelector("#agentGenerateBtn"),
+  generationJobSelect: document.querySelector("#generationJobSelect"),
+  generationTaskSelect: document.querySelector("#generationTaskSelect"),
   agentTaskDetail: document.querySelector("#agentTaskDetail"),
   agentDraftList: document.querySelector("#agentDraftList"),
   testDesignForm: document.querySelector("#testDesignForm"),
@@ -129,9 +120,12 @@ const els = {
   testDesignContentInput: document.querySelector("#testDesignContentInput"),
   testDesignPlatformInput: document.querySelector("#testDesignPlatformInput"),
   testDesignConcurrencyInput: document.querySelector("#testDesignConcurrencyInput"),
+  testDesignTokenBudgetInput: document.querySelector("#testDesignTokenBudgetInput"),
+  testDesignDurationInput: document.querySelector("#testDesignDurationInput"),
   testDesignReviewerInput: document.querySelector("#testDesignReviewerInput"),
   testDesignProviderInput: document.querySelector("#testDesignProviderInput"),
   testDesignModelInput: document.querySelector("#testDesignModelInput"),
+  testDesignThinkingInput: document.querySelector("#testDesignThinkingInput"),
   testDesignBaseUrlInput: document.querySelector("#testDesignBaseUrlInput"),
   testDesignApiKeyInput: document.querySelector("#testDesignApiKeyInput"),
   testDesignGenerateBtn: document.querySelector("#testDesignGenerateBtn"),
@@ -182,12 +176,16 @@ const els = {
   performanceFaultDuration: document.querySelector("#performanceFaultDuration"),
   performanceFaultIntensity: document.querySelector("#performanceFaultIntensity"),
   performanceFaultAsset: document.querySelector("#performanceFaultAsset"),
+  performanceFaultWorkload: document.querySelector("#performanceFaultWorkload"),
   performanceFaultCreateResult: document.querySelector("#performanceFaultCreateResult"),
   performanceFaultRunList: document.querySelector("#performanceFaultRunList"),
   chaosGeneratorForm: document.querySelector("#chaosGeneratorForm"),
   chaosTopology: document.querySelector("#chaosTopology"),
   chaosBusinessProfile: document.querySelector("#chaosBusinessProfile"),
   chaosAndroidDevice: document.querySelector("#chaosAndroidDevice"),
+  chaosAndroidDeviceField: document.querySelector("#chaosAndroidDeviceField"),
+  chaosAndroidDevices: document.querySelector("#chaosAndroidDevices"),
+  chaosTopologyHint: document.querySelector("#chaosTopologyHint"),
   chaosRecording: document.querySelector("#chaosRecording"),
   chaosSeed: document.querySelector("#chaosSeed"),
   chaosMap: document.querySelector("#chaosMap"),
@@ -251,14 +249,19 @@ const els = {
   loadTestBuilderStatus: document.querySelector("#loadTestBuilderStatus"),
   loadTestRunCount: document.querySelector("#loadTestRunCount"),
   loadTestRunList: document.querySelector("#loadTestRunList"),
+  loadTestEnvironmentStatus: document.querySelector("#loadTestEnvironmentStatus"),
+  loadTestEnvironmentChecks: document.querySelector("#loadTestEnvironmentChecks"),
+  loadTestEnvironmentRefresh: document.querySelector("#loadTestEnvironmentRefresh"),
+  loadTestConnectivityBtn: document.querySelector("#loadTestConnectivityBtn"),
+  loadTestCapacityBtn: document.querySelector("#loadTestCapacityBtn"),
+  loadTestRampPreview: document.querySelector("#loadTestRampPreview"),
 };
 
 const viewMeta = {
   overview: ["概览", "设备、项目配置和近期质量状态一目了然。"],
   execution: ["执行监控", "集中查看测试用例状态、完整结果、性能图表和执行资源。"],
   recorder: ["操作录制", "录制 Windows Lyra 游戏动作，编辑时间轴并预检跨端回放。"],
-  "test-design": ["测试设计", "将完整需求拆成 BLOCK、LU/ILU 和可追溯用例，再选择自动化落地路径。"],
-  agent: ["用例生成", "通过人工审核的测试规格和代码补丁生成可靠 CQTest。"],
+  "test-generation": ["测试用例生成", "从需求生成、用例评审到自动化实现和执行验证。"],
   investigations: ["Agent 调查", "查看异常调查、补证复测、证据声明、限制和只读报告投影。"],
   cases: ["用例执行", "筛选并运行 CQTest、自动化测试和录制回放，快速查看本次执行摘要。"],
   "load-testing": ["服务器压测", "用 BotClient 代理玩家，执行阶梯加压并评估服务端安全容量。"],
@@ -304,6 +307,10 @@ let latestChaosRuns = [];
 let latestChaosExperiments = [];
 let activeChaosExperimentId = "";
 let latestLoadTestRuns = [];
+let loadEnvironment = null;
+let loadEnvironmentGeneration = 0;
+let loadEnvironmentTimer = null;
+let loadSubmissionBusy = false;
 let latestAutomationRuns = [];
 let activeSceneLayerMatrixId = localStorage.getItem("lyra.sceneLayerMatrixId") || "";
 let activePerformanceDiagnosisRunId = "";
@@ -317,6 +324,7 @@ let agentProgressMode = "testspec";
 let activeTestDesignJobId = "";
 let testDesignPollTimer = null;
 let latestTestDesignCases = [];
+let latestTestDesignReviewIssues = [];
 
 const LOCAL_WINDOWS_CLIENT_ID = "local-windows-client";
 const LOCAL_WINDOWS_SERVER_ID = "local-windows-server";
@@ -411,28 +419,12 @@ function maskSecret(value) {
 }
 
 function readAgentLlmConfigFromForm() {
-  const provider = els.agentProviderInput?.value || "qwen";
-  const preset = AGENT_LLM_PROVIDER_PRESETS[provider] || AGENT_LLM_PROVIDER_PRESETS.qwen;
-  return {
-    provider,
-    model: els.agentModelInput?.value.trim() || preset.model,
-    base_url: els.agentBaseUrlInput?.value.trim() || preset.base_url,
-    api_key: els.agentApiKeyInput?.value.trim() || runtimeAgentApiKey,
-  };
+  return readTestDesignLlmConfig();
 }
 
 function applyAgentLlmConfig(config) {
-  const provider = config.provider || "qwen";
-  const preset = AGENT_LLM_PROVIDER_PRESETS[provider] || AGENT_LLM_PROVIDER_PRESETS.qwen;
-  if (els.agentProviderInput) els.agentProviderInput.value = provider;
-  if (els.agentModelInput) els.agentModelInput.value = config.model || preset.model;
-  if (els.agentBaseUrlInput) els.agentBaseUrlInput.value = config.base_url || preset.base_url;
   runtimeAgentApiKey = config.api_key || runtimeAgentApiKey;
-  if (els.agentApiKeyInput) els.agentApiKeyInput.value = runtimeAgentApiKey;
-  if (els.agentConfigStatus) {
-    const model = config.model || preset.model;
-    els.agentConfigStatus.textContent = `当前供应商：${preset.label} / 模型：${model || "未配置"} / Key：${maskSecret(runtimeAgentApiKey)}`;
-  }
+  applyTestDesignLlmConfig(config);
 }
 
 function persistAgentLlmConfig() {
@@ -443,13 +435,13 @@ function persistAgentLlmConfig() {
 }
 
 function applyAgentProviderPreset() {
-  const provider = els.agentProviderInput?.value || "qwen";
+  const provider = els.testDesignProviderInput?.value || "qwen";
   const preset = AGENT_LLM_PROVIDER_PRESETS[provider] || AGENT_LLM_PROVIDER_PRESETS.qwen;
-  if (els.agentModelInput && preset.model) {
-    els.agentModelInput.value = preset.model;
+  if (els.testDesignModelInput && preset.model) {
+    els.testDesignModelInput.value = preset.model;
   }
-  if (els.agentBaseUrlInput && provider !== "compatible") {
-    els.agentBaseUrlInput.value = preset.base_url;
+  if (els.testDesignBaseUrlInput && provider !== "compatible") {
+    els.testDesignBaseUrlInput.value = preset.base_url;
   }
   persistAgentLlmConfig();
 }
@@ -582,6 +574,10 @@ function ensureCaseDetailDrawer() {
 }
 
 function switchView(viewName) {
+  if (["agent", "test-design"].includes(viewName)) {
+    setGenerationStage(viewName === "agent" ? "automation" : "design", false);
+    viewName = "test-generation";
+  }
   els.navItems.forEach((item) => item.classList.toggle("active", item.dataset.viewTarget === viewName));
   els.views.forEach((view) => view.classList.toggle("active", view.dataset.view === viewName));
   const [title, subtitle] = viewMeta[viewName] || viewMeta.overview;
@@ -679,6 +675,14 @@ function statusText(status) {
     not_run: "未执行",
     running: "运行中",
     queued: "排队",
+    operation_queued: "后台排队中",
+    waiting_case_review: "等待用例评审",
+    case_design_completed: "用例评审完成",
+    waiting_requirement_confirmation: "等待需求确认",
+    partial_success: "部分完成",
+    human_approved: "已批准",
+    ai_reviewed: "已审查",
+    needs_revision: "待修改",
     dry_run: "预演",
     ready: "可运行",
     draft: "草稿",
@@ -716,6 +720,7 @@ function statusText(status) {
     building: "编译中",
     running_test: "执行测试",
     cancelled: "已取消",
+    recovering: "恢复确认中",
   };
   return labels[normalized] || "未知状态";
 }
@@ -963,8 +968,7 @@ async function pollAgentProgress(taskId, requestToken) {
     if (terminalStates.has(response.task.status)) {
       stopAgentProgressPolling();
       if (agentProgressMode === "testspec") {
-        els.agentGenerateBtn.disabled = false;
-        els.agentGenerateBtn.textContent = "生成测试规格";
+        // Historical TestSpec jobs share the automation task panel.
       }
       return;
     }
@@ -973,8 +977,7 @@ async function pollAgentProgress(taskId, requestToken) {
     stopAgentProgressPolling();
     renderAgentProgress(null, `进度查询失败：${error.message}`);
     if (agentProgressMode === "testspec") {
-      els.agentGenerateBtn.disabled = false;
-      els.agentGenerateBtn.textContent = "生成测试规格";
+      // Historical TestSpec jobs share the automation task panel.
     }
   }
 }
@@ -1237,6 +1240,7 @@ function renderPerformanceFaultRuns(runs) {
     gpu: "GPU 压力",
     memory_retention: "内存驻留",
     memory_churn: "内存抖动",
+    memory_bandwidth: "内存读写带宽",
     synchronous_asset_load: "同步加载 Hitch",
     unknown_frame_degradation: "未归因帧退化",
   };
@@ -1264,17 +1268,17 @@ function renderPerformanceFaultRuns(runs) {
   }
   els.performanceFaultRunList.innerHTML = runs.map((run) => {
     const evaluation = run.evaluation || {};
-    const validity = evaluation.experiment_validity || (run.status === "completed" ? "inconclusive" : "pending");
+    const validity = evaluation.diagnosis_validity || evaluation.experiment_validity || (run.status === "completed" ? "inconclusive" : "pending");
     const environment = evaluation.environment || {};
-    const validityReasons = (evaluation.validity_reasons || []).join("；");
+    const validityReasons = [...(evaluation.validity_reasons || []), ...(evaluation.diagnosis_reasons || [])].join("；");
     const isControl = Boolean(run.plan?.control);
     const faultNames = (run.plan?.faults || []).map((item) => typeLabels[item.type] || item.type);
     const title = isControl ? (roleLabels[evaluation.evaluation_role] || "无故障对照") : (faultNames.join(" + ") || "故障实验");
     const createdAt = String(run.created_at || "").replace("T", " ").slice(0, 19);
     const runClass = run.status === "failed" ? "is-failed"
-      : run.status === "running" || run.status === "queued" ? "is-running"
+      : ["running", "queued", "recovering"].includes(run.status) ? "is-running"
         : validity === "valid" ? "is-valid" : "is-invalid";
-    const metrics = isControl
+    const metrics = validity !== "valid" ? [["PRECISION", "—", false], ["RECALL", "—", false], ["F1", "—", false], ["IOU", "—", false]] : isControl
       ? [
           ["误报", evaluation.false_positives, validity === "valid" && Number(evaluation.false_positives || 0) === 0],
           ["FP / HOUR", metricValue(evaluation.false_positives_per_hour, 1), validity === "valid" && Number(evaluation.false_positives_per_hour || 0) === 0],
@@ -1311,6 +1315,8 @@ function renderPerformanceFaultRuns(runs) {
       </div>
       <details class="fault-run-details"><summary>查看环境与检测证据</summary>
         <div class="fault-run-detail-body">
+          ${(evaluation.fault_reports || []).map(renderFaultExecutionReport).join("")}
+          ${evaluation.fault_reports?.length ? "" : (evaluation.injection_evidence || []).map((item) => `<div><b>${escapeHtml(item.fault_id)}</b><p>${escapeHtml(formatFaultWorkloadRequest(item.requested))}</p>${formatFaultWorkloadEvidence(item.actual)}</div>`).join("")}
           <div class="fault-meta-grid">
             <div><span>评测角色</span><strong>${escapeHtml(roleLabels[evaluation.evaluation_role] || "待确定")}</strong></div>
             <div><span>画质 / 帧预算</span><strong>${escapeHtml(run.plan?.quality_profile || "default")} / ${Number(run.plan?.expected_frame_budget_ms || 16.667).toFixed(3)} ms</strong></div>
@@ -1508,6 +1514,12 @@ function normalizedPerformanceSummary(perf) {
 
 const PERFORMANCE_CHART_COLORS = ["#2563eb", "#ef5da8", "#16a085", "#7c3aed"];
 
+function makeSvg(tag, attributes = {}) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  Object.entries(attributes).forEach(([key, value]) => node.setAttribute(key, String(value)));
+  return node;
+}
+
 function mountPerformanceTrendChart(container, chart) {
   const metricNumber = (value) => value === null || value === undefined || value === "" ? Number.NaN : Number(value);
   const series = Array.isArray(chart?.series)
@@ -1530,13 +1542,6 @@ function mountPerformanceTrendChart(container, chart) {
   const frameRange = Math.max(1, lastFrame - firstFrame);
   const xAt = (index) => plot.left + ((Number(frames[index]) - firstFrame) / frameRange) * plotWidth;
   const yAt = (value) => plot.top + plotHeight - (Number(value) / yMax) * plotHeight;
-  const svgNs = "http://www.w3.org/2000/svg";
-  const makeSvg = (tag, attributes = {}) => {
-    const node = document.createElementNS(svgNs, tag);
-    Object.entries(attributes).forEach(([key, value]) => node.setAttribute(key, String(value)));
-    return node;
-  };
-
   container.replaceChildren();
   const header = document.createElement("div");
   header.className = "performance-trend-head";
@@ -2091,6 +2096,13 @@ function renderDevices(devices) {
     selectedDeviceId = "";
     if (els.deviceIdInput.value.startsWith("demo-")) els.deviceIdInput.value = "";
     if (els.automationDeviceInput.value.startsWith("demo-")) els.automationDeviceInput.value = "";
+  }
+  if (els.chaosAndroidDevices) {
+    els.chaosAndroidDevices.innerHTML = devices.filter((device) => device.state === "device")
+      .map((device) => `<option value="${escapeHtml(device.id)}">${escapeHtml(device.model || device.id)}</option>`).join("");
+  }
+  if (els.chaosAndroidDevice && !els.chaosAndroidDevice.value.trim() && selectedDeviceId) {
+    els.chaosAndroidDevice.value = selectedDeviceId;
   }
 }
 
@@ -2893,6 +2905,7 @@ function renderAgentTask(response) {
   }
   const task = response.task;
   lastAgentTask = task;
+  renderGenerationTaskSummary(task);
   if (task.status === "TESTSPEC_REVIEW_REQUIRED") {
     renderTestSpecReview(task);
     return;
@@ -3025,7 +3038,7 @@ function renderAgentTask(response) {
           .join("")}
       </div>
       ${
-        ["TESTSPEC_APPROVED", "EXPLORATION_REQUIRED", "PLAN_READY", "CAPABILITY_GAP"].includes(task.status) ||
+        ["TESTSPEC_APPROVED", "EXPLORATION_REQUIRED", "PLAN_READY", "CAPABILITY_GAP", "IMPLEMENTATION_DRAFT", "IMPLEMENTATION_BLOCKED"].includes(task.status) ||
         (task.status === "FAILED" && Object.keys(task.result?.approved_testspec || {}).length)
           ? `<div class="button-row">
               <button class="primary-button" type="button" data-agent-action="regenerate-patch">继续生成测试代码</button>
@@ -3033,6 +3046,7 @@ function renderAgentTask(response) {
             </div>`
           : ""
       }
+      ${generationTaskIsRunning(task.status) ? '<div class="button-row"><button class="danger-button" type="button" data-agent-action="cancel-task">取消后台任务</button></div>' : ""}
     </article>
   `;
 }
@@ -3078,6 +3092,9 @@ function agentGenerationIssues(failure) {
 }
 
 function renderPlanningReview(task) {
+  if (task.result?.testspec?.source_case_id) {
+    return '<section class="agent-planning-panel wide-field"><p class="step">规格由已批准用例转换，保留需求来源、动作次数和断言检查点。实现阶段只选择执行方式与代码绑定。</p></section>';
+  }
   const grounding = task.result?.grounding || {};
   const review = grounding.planning_review || {};
   const context = grounding.planner_context || {};
@@ -3111,6 +3128,7 @@ function renderPlanningReview(task) {
 
 function renderTestSpecReview(task) {
   const spec = task.result?.testspec || {};
+  const fromDesign = Boolean(spec.source_case_id);
   els.agentTaskDetail.innerHTML = `
     <article class="agent-review">
       <div class="panel-head compact">
@@ -3141,12 +3159,15 @@ function renderTestSpecReview(task) {
         <label class="wide-field"><span>重新生成反馈</span><textarea id="testspecFeedbackInput" rows="2" placeholder="会同时带上当前已编辑的测试规格。例如：不要依赖真实武器资产，优先使用模拟武器或最小化测试对象。"></textarea></label>
         <div class="button-row three wide-field">
           <button class="primary-button" type="button" data-agent-action="approve-testspec">确认并生成测试代码</button>
-          <button class="secondary-button" type="button" data-agent-action="regenerate-testspec">按当前修改重新生成</button>
+          ${fromDesign ? '<span class="step">需求、步骤和断言来自已批准用例；修改请返回源用例。</span>' : '<button class="secondary-button" type="button" data-agent-action="regenerate-testspec">按当前修改重新生成</button>'}
           <button class="danger-button" type="button" data-agent-action="cancel-task">取消任务</button>
         </div>
       </form>
     </article>
   `;
+  if (fromDesign) {
+    els.agentTaskDetail.querySelectorAll('[data-testspec-field="target_behavior"], [data-testspec-field="arrange"], [data-testspec-field="act"], [data-testspec-field="assert"]').forEach((field) => { field.readOnly = true; });
+  }
 }
 
 function renderPatchReview(task) {
@@ -3233,7 +3254,7 @@ function renderAgentDrafts(drafts) {
           <div class="step">风险：${escapeHtml((draft.risks || []).join("；") || "无")}</div>
           <div class="button-row single">
             <button class="secondary-button" type="button" data-promote-draft="${escapeHtml(draft.id)}" ${
-              draft.status === "promoted" ? "disabled" : ""
+              draft.status !== "ready" ? "disabled" : ""
             }>确认入库</button>
           </div>
         </article>
@@ -3257,13 +3278,14 @@ async function loadAgentDrafts() {
 function readTestDesignLlmConfig() {
   const provider = els.testDesignProviderInput?.value || "qwen";
   const preset = AGENT_LLM_PROVIDER_PRESETS[provider] || AGENT_LLM_PROVIDER_PRESETS.qwen;
-  const apiKey = els.testDesignApiKeyInput?.value.trim() || runtimeAgentApiKey;
-  if (apiKey) runtimeAgentApiKey = apiKey;
+  const apiKey = els.testDesignApiKeyInput?.value.trim() || "";
+  runtimeAgentApiKey = apiKey;
   return {
     provider,
     model: els.testDesignModelInput?.value.trim() || preset.model,
     base_url: els.testDesignBaseUrlInput?.value.trim() || preset.base_url,
     api_key: apiKey,
+    ...(els.testDesignThinkingInput?.value ? { enable_thinking: els.testDesignThinkingInput.value === "true" } : {}),
   };
 }
 
@@ -3274,6 +3296,7 @@ function applyTestDesignLlmConfig(config) {
   els.testDesignProviderInput.value = provider;
   els.testDesignModelInput.value = config.model || preset.model;
   els.testDesignBaseUrlInput.value = config.base_url || preset.base_url;
+  if (els.testDesignThinkingInput) els.testDesignThinkingInput.value = config.enable_thinking == null ? "" : String(config.enable_thinking);
   if (runtimeAgentApiKey) els.testDesignApiKeyInput.value = runtimeAgentApiKey;
 }
 
@@ -3282,20 +3305,27 @@ function renderTestDesignJob(job) {
   const progress = job.progress || {};
   const completed = Number(progress.completed || 0);
   const total = Number(progress.total || 9);
-  const percent = Math.min(100, Math.round((completed / total) * 100));
+  const percent = job.status === "CASE_DESIGN_COMPLETED" ? 100 : Math.min(100, Math.round((completed / total) * 100));
   const checkpoints = job.checkpoints || [];
+  const llmCalls = checkpoints.filter((item) => item.step_name?.startsWith("llm_call:"));
+  const chargedTokens = llmCalls.reduce((sum, item) => sum + Number(item.payload?.charged_tokens || 0), 0);
+  const tokenLimit = Number(job.generation_policy?.token_budget || 200000);
   const reviewIssues = job.result?.review?.issues || [];
+  latestTestDesignReviewIssues = reviewIssues;
   const resolutions = job.result?.requirement_review?.resolutions || [];
   const automaticResolutions = resolutions.filter((item) => item.disposition?.startsWith("AUTO_RESOLVED") || item.disposition === "DISMISSED_LOW_VALUE");
   const staleRequirementReview = job.status === "WAITING_REQUIREMENT_CONFIRMATION" && !job.result?.semantic_requirement;
-  els.testDesignJobStatus.textContent = `${job.status} · ${percent}%`;
+  els.testDesignJobStatus.textContent = `${statusText(job.status)} · ${percent}%`;
   els.testDesignProgress.innerHTML = `
     <article class="test-design-status-card">
-      <div><span class="status ${statusClass(job.status)}">${escapeHtml(job.status)}</span><strong>${escapeHtml(job.summary || "")}</strong></div>
+      <div><span class="status ${statusClass(job.status)}">${escapeHtml(statusText(job.status))}</span><strong>${escapeHtml(job.summary || "")}</strong></div>
       <div class="test-design-progress-track"><i style="width:${percent}%"></i></div>
-      ${staleRequirementReview ? '<p class="agent-validation-errors">这是后端重启前生成的旧版需求审查记录，不会自动改写历史结果。请重新点击“生成测试设计”，新任务会使用语义推导和历史 TestIR 裁决。</p>' : ""}
+      <p>模型预算：${chargedTokens.toLocaleString()} / ${tokenLimit.toLocaleString()} token · ${llmCalls.length} 次调用</p>
+      ${staleRequirementReview ? '<p class="agent-validation-errors">这是后端重启前生成的旧版需求审查记录，不会自动改写历史结果。请重新点击“生成测试用例”，新任务会使用语义推导和历史 TestIR 裁决。</p>' : ""}
       ${job.error ? `<p class="agent-validation-errors">${escapeHtml(job.error)}</p>` : ""}
-      <ol class="test-design-checkpoints">${checkpoints.map((item) => `<li><b>${escapeHtml(item.step_name)}</b><span>${escapeHtml(item.status)}</span></li>`).join("")}</ol>
+      ${job.status === "PARTIAL_SUCCESS" ? `<button class="secondary-button compact-button" type="button" data-test-design-retry="${escapeHtml(job.id)}">重试失败 Unit / 审查</button>` : ""}
+      ${Object.keys(job.result?.unit_failures || {}).length ? `<div class="agent-validation-errors"><strong>失败 Unit</strong><ul>${Object.entries(job.result.unit_failures).map(([unit, reason]) => `<li>${escapeHtml(unit)}：${escapeHtml(reason)}</li>`).join("")}</ul></div>` : ""}
+      <ol class="test-design-checkpoints">${checkpoints.map((item) => `<li><b>${escapeHtml(item.step_name)}</b><span>${escapeHtml(item.status)}${item.step_name?.startsWith("llm_call:") ? ` · ${Number(item.payload?.charged_tokens || 0).toLocaleString()} token${item.payload?.error_category ? ` · ${escapeHtml(item.payload.error_category)}` : ""}` : ""}</span></li>`).join("")}</ol>
       ${automaticResolutions.length ? `<details class="test-design-artifact" open><summary>自动消解了 ${automaticResolutions.length} 个非产品问题</summary><ul>${automaticResolutions.map((item) => `<li><b>${escapeHtml(item.question_id)}</b> · ${escapeHtml(item.disposition)}：${escapeHtml(item.reason)}${item.evidence_refs?.length ? `<small>证据：${item.evidence_refs.map(escapeHtml).join("、")}</small>` : ""}</li>`).join("")}</ul></details>` : ""}
       ${reviewIssues.length ? `<div class="agent-validation-errors"><strong>独立 Reviewer：${reviewIssues.length} 个问题</strong><ul>${reviewIssues.map((issue) => `<li>${escapeHtml(issue.case_id || "全局")} · ${escapeHtml(issue.issue_type)}：${escapeHtml(issue.message)}</li>`).join("")}</ul></div>` : ""}
     </article>`;
@@ -3321,7 +3351,7 @@ function renderTestDesignConfirmations(job) {
     </form>`;
 }
 
-async function loadTestDesignResults(jobId) {
+async function loadTestDesignResults(jobId, job = null) {
   const [blocks, units, cases, coverage] = await Promise.all([
     getJson(`/api/test-design/jobs/${encodeURIComponent(jobId)}/blocks`),
     getJson(`/api/test-design/jobs/${encodeURIComponent(jobId)}/units`),
@@ -3329,10 +3359,10 @@ async function loadTestDesignResults(jobId) {
     getJson(`/api/test-design/jobs/${encodeURIComponent(jobId)}/coverage`),
   ]);
   latestTestDesignCases = cases;
-  renderTestDesignResults(blocks, units, cases, coverage);
+  renderTestDesignResults(blocks, units, cases, coverage, job?.result?.review?.issues || []);
 }
 
-function renderTestDesignResults(blocks, units, caseRecords, coverage) {
+function renderTestDesignResults(blocks, units, caseRecords, coverage, reviewIssues = []) {
   if (!els.testDesignResults) return;
   const lus = units.filter((item) => item.unit_type === "LU");
   const ilus = units.filter((item) => item.unit_type === "ILU");
@@ -3359,11 +3389,11 @@ function renderTestDesignResults(blocks, units, caseRecords, coverage) {
     <section class="test-design-case-section">
       <div class="subsection-head"><strong>用例批量评审</strong><span>只有批准且路由为 CQTest 的用例可以进入代码生成</span></div>
       <div class="button-row"><button class="primary-button" type="button" data-test-design-batch="approve">批准选中</button><button class="secondary-button" type="button" data-test-design-batch="reject">拒绝选中</button></div>
-      <div class="test-design-case-list">${caseRecords.map(renderTestDesignCase).join("")}</div>
+      <div class="test-design-case-list">${caseRecords.map((record) => renderTestDesignCase(record, reviewIssues)).join("")}</div>
     </section>`;
 }
 
-function renderTestDesignCase(record) {
+function renderTestDesignCase(record, reviewIssues = []) {
   const value = record.case;
   const route = record.automation_decision || {};
   const canAutomate = value.review_status === "human_approved" && route.decision === "cqtest";
@@ -3372,14 +3402,16 @@ function renderTestDesignCase(record) {
     ? `缺少：${route.missing_capabilities.join("、")}`
     : (route.reason || `当前 Runner 为 ${route.decision || "未路由"}`);
   const nextAction = canAutomate
-    ? `<button class="primary-button compact-button" type="button" data-create-design-automation="${escapeHtml(value.case_id)}">下一步：创建 Lyra TestSpec</button>`
+    ? `<button class="primary-button compact-button" type="button" data-create-design-automation="${escapeHtml(value.case_id)}">${record.automation_task_id ? "继续自动化实现" : "生成自动化实现"}</button>`
     : (isApproved ? `<button class="secondary-button compact-button" type="button" disabled title="${escapeHtml(blockedReason)}">暂不可进入自动化</button>` : "");
   const steps = value.steps || [];
+  const issues = reviewIssues.filter((issue) => !issue.case_id || issue.case_id === value.case_id);
   return `<article class="test-design-case-card">
-    <header><label><input type="checkbox" data-test-design-case-select value="${escapeHtml(value.case_id)}" /><span></span></label><div><strong>${escapeHtml(value.title)}</strong><small>${escapeHtml(value.case_id)} · ${escapeHtml(value.source_unit_id)}</small></div><span class="status ${statusClass(value.review_status)}">${escapeHtml(value.review_status)}</span></header>
+    <header><label><input type="checkbox" data-test-design-case-select value="${escapeHtml(value.case_id)}" /><span></span></label><div><strong>${escapeHtml(value.title)}</strong><small>${escapeHtml(value.case_id)} · ${escapeHtml(value.source_unit_id)}</small></div><span class="status ${statusClass(value.review_status)}">${escapeHtml(statusText(value.review_status))}</span></header>
     <p>${escapeHtml(value.objective)}</p>
     <ol>${steps.map((step) => `<li>${escapeHtml(step.action)}${step.expected?.length ? `<em> → ${escapeHtml(step.expected.join("；"))}</em>` : ""}</li>`).join("")}</ol>
-    <footer><span>${escapeHtml(value.priority)} · ${escapeHtml(value.case_type)}</span><span>Runner：<b>${escapeHtml(route.decision || "未路由")}</b></span>${nextAction}</footer>
+    ${issues.length ? `<div class="agent-validation-errors"><strong>独立审查问题</strong><ul>${issues.map((issue) => `<li>${escapeHtml(issue.severity)} · ${escapeHtml(issue.issue_type)}：${escapeHtml(issue.message)}${issue.evidence_refs?.length ? `（${issue.evidence_refs.map(escapeHtml).join("、")}）` : ""}</li>`).join("")}</ul></div>` : ""}
+    <footer><span>${escapeHtml(value.priority)} · ${escapeHtml(value.case_type)} · v${Number(value.version || 1)}</span><span>执行驱动候选：<b>${escapeHtml(route.decision || "未路由")}</b></span><button class="secondary-button compact-button" type="button" data-edit-design-case="${escapeHtml(value.case_id)}">修改用例</button>${nextAction}</footer>
     ${isApproved && !canAutomate ? `<small class="agent-validation-errors">${escapeHtml(blockedReason)}</small>` : ""}
   </article>`;
 }
@@ -3390,15 +3422,15 @@ async function pollTestDesignJob(jobId) {
     const job = await getJson(`/api/test-design/jobs/${encodeURIComponent(jobId)}`);
     if (jobId !== activeTestDesignJobId) return;
     renderTestDesignJob(job);
-    const waiting = new Set(["WAITING_REQUIREMENT_CONFIRMATION", "WAITING_CASE_REVIEW", "CASE_DESIGN_COMPLETED", "FAILED", "CANCELLED"]);
-    if (["WAITING_CASE_REVIEW", "CASE_DESIGN_COMPLETED"].includes(job.status)) {
-      await loadTestDesignResults(jobId);
+    const waiting = new Set(["WAITING_REQUIREMENT_CONFIRMATION", "WAITING_CASE_REVIEW", "PARTIAL_SUCCESS", "CASE_DESIGN_COMPLETED", "FAILED", "CANCELLED"]);
+    if (["WAITING_CASE_REVIEW", "PARTIAL_SUCCESS", "CASE_DESIGN_COMPLETED", "FAILED"].includes(job.status)) {
+      await loadTestDesignResults(jobId, job);
     }
     if (!waiting.has(job.status)) {
       testDesignPollTimer = setTimeout(() => pollTestDesignJob(jobId), 1000);
     } else {
       els.testDesignGenerateBtn.disabled = false;
-      els.testDesignGenerateBtn.textContent = "生成测试设计";
+      els.testDesignGenerateBtn.textContent = "生成测试用例";
     }
   } catch (error) {
     els.testDesignProgress.innerHTML = `<p class="agent-validation-errors">任务查询失败：${escapeHtml(error.message)}</p>`;
@@ -4016,6 +4048,7 @@ let chaosFaultTypes = {
   gpu: { label: "GPU 渲染压力", category: "ue", provider: "LyraTestAgent", field: "intensity", strengthLabel: "屏幕百分比", unit: "%", value: 150, max: 200, patterns: ["sustained", "ramp"] },
   memory_retention: { label: "内存驻留", category: "ue", provider: "LyraTestAgent", field: "intensity", strengthLabel: "驻留内存", unit: "MB", value: 64, max: 128, patterns: ["sustained", "step", "growth", "recover", "ramp"] },
   memory_churn: { label: "内存分配/释放抖动", category: "ue", provider: "LyraTestAgent", field: "intensity", strengthLabel: "每帧分配量", unit: "MB/frame", value: 8, max: 32, patterns: ["sustained", "burst"] },
+  memory_bandwidth: { label: "内存读写带宽", category: "ue", provider: "LyraTestAgent", field: "intensity", strengthLabel: "逻辑读写预算", unit: "MiB/s", value: 256, max: 4096, patterns: ["sustained", "burst", "ramp"] },
   disk_io: { label: "同步磁盘 I/O", category: "ue", provider: "LyraTestAgent", field: "intensity", strengthLabel: "每秒读写量", unit: "MB/s", value: 4, max: 16, patterns: ["sustained", "burst", "ramp"] },
   synchronous_asset_load: { label: "同步资源冷加载", category: "ue", provider: "LyraTestAgent", field: "intensity", strengthLabel: "执行次数", unit: "次", value: 1, max: 1, patterns: ["sustained"], requiresAsset: true, mustBeFirst: true },
   forced_gc: { label: "UE 强制垃圾回收", category: "ue", provider: "LyraTestAgent", field: "intensity", strengthLabel: "执行次数", unit: "次", value: 1, max: 5, patterns: ["sustained"] },
@@ -4025,7 +4058,7 @@ let chaosFaultTypes = {
 
 let chaosFaultGroups = [
   { key: "network", label: "网络链路", types: ["latency", "jitter", "packet_loss", "disconnect", "bandwidth_limit"] },
-  { key: "resource", label: "资源压力", types: ["game_thread_cpu", "render_thread_cpu", "gpu", "memory_retention", "memory_churn", "disk_io"] },
+  { key: "resource", label: "资源压力", types: ["game_thread_cpu", "render_thread_cpu", "gpu", "memory_retention", "memory_churn", "memory_bandwidth", "disk_io"] },
   { key: "ue_internal", label: "UE 内部", types: ["game_thread_hitch", "world_time_dilation", "forced_gc", "synchronous_asset_load"] },
 ];
 
@@ -4088,7 +4121,101 @@ function createChaosFault(type = "latency") {
     asset_path: "",
   };
   if (config.field) fault[config.field] = config.value;
+  const workload = defaultFaultWorkload(type);
+  if (workload) { fault.workload = workload; fault.workload_version = ["memory_retention", "memory_churn"].includes(type) ? 3 : 2; }
   return fault;
+}
+
+function defaultFaultWorkload(type) {
+  if (!["memory_retention", "memory_churn", "memory_bandwidth", "disk_io"].includes(type)) return null;
+  return {
+    execution_thread: "worker",
+    ...(type === "memory_churn" ? { target_allocations_per_sec: 1000, max_mib_per_sec: 64 } : {}),
+    ...(type === "memory_retention" ? { ramp_up_seconds: 1, hold_seconds: 3, ramp_down_seconds: 1 } : {}),
+    min_block_bytes: 64, max_block_bytes: 1048576,
+    min_lifetime_ms: 20, max_lifetime_ms: 1000, max_live_blocks: 1024,
+    max_live_mib: type === "memory_retention" ? 128 : 64,
+    touch_pages: false, buffer_mib: 16, chunk_bytes: 262144,
+  };
+}
+
+function renderFaultWorkloadFields(type, workload) {
+  if (!workload) return "";
+  const numeric = (field, label, min, max, fallback) => `<label><span>${label}</span><input type="number" min="${min}" max="${max}" step="any" data-workload-field="${field}" value="${workload[field] ?? fallback ?? ""}" /></label>`;
+  const thread = `<label><span>执行线程</span><select data-workload-field="execution_thread"><option value="worker" ${workload.execution_thread === "worker" ? "selected" : ""}>后台 Worker</option><option value="game_thread" ${workload.execution_thread === "game_thread" ? "selected" : ""}>Game Thread</option></select></label>`;
+  if (type === "memory_retention") return thread
+    + numeric("ramp_up_seconds", "增长阶段（秒）", 0, 30, 1)
+    + numeric("hold_seconds", "保持阶段（秒）", 0, 30, 3)
+    + numeric("ramp_down_seconds", "释放阶段（秒）", 0, 30, 1)
+    + numeric("max_live_mib", "占用上限（MiB）", 1, 128, 128);
+  if (type === "memory_churn") return thread
+    + numeric("target_allocations_per_sec", "目标申请次数 / 秒", 1, 10000, workload.allocation_rate_per_second ?? 1000)
+    + numeric("max_mib_per_sec", "申请量上限（MiB/s）", 0.001, 512, workload.allocation_mib_per_second ?? 64)
+    + numeric("min_block_bytes", "最小块（字节）", 64, 1048576, 64)
+    + numeric("max_block_bytes", "最大块（字节）", 64, 1048576, 1048576)
+    + numeric("min_lifetime_ms", "最短存活（ms）", 1, 30000, 20)
+    + numeric("max_lifetime_ms", "最长存活（ms）", 1, 30000, 1000)
+    + numeric("max_live_blocks", "存活块上限", 1, 4096, 1024)
+    + numeric("max_live_mib", "存活容量上限（MiB）", 1, 128, 64)
+    + `<label><span>申请后逐页写入</span><input type="checkbox" data-workload-field="touch_pages" ${workload.touch_pages ? "checked" : ""} /></label>`;
+  return thread + (type === "memory_bandwidth" ? numeric("buffer_mib", "每块缓冲区（MiB，共两块）", 1, 64, 16) : "")
+    + numeric("chunk_bytes", "每批处理（字节）", 64, 1048576, 262144);
+}
+
+function readFaultWorkloadFields(container, type, seed) {
+  const workload = defaultFaultWorkload(type);
+  if (!workload) return null;
+  container?.querySelectorAll("[data-workload-field]").forEach((field) => {
+    if (field.value === "" && field.type !== "checkbox") {
+      if (["ramp_up_seconds", "hold_seconds", "ramp_down_seconds"].includes(field.dataset.workloadField)) workload[field.dataset.workloadField] = null;
+      return;
+    }
+    workload[field.dataset.workloadField] = field.type === "checkbox" ? field.checked
+      : field.dataset.workloadField === "execution_thread" ? field.value : Number(field.value);
+    if (field.dataset.workloadField === "allocation_rate_per_second") workload.target_allocations_per_sec = Number(field.value);
+    if (field.dataset.workloadField === "allocation_mib_per_second") workload.max_mib_per_sec = Number(field.value);
+  });
+  workload.seed = seed;
+  return workload;
+}
+
+function formatFaultWorkloadEvidence(evidence) {
+  if (!evidence || typeof evidence !== "object" || ![1, 2, 3].includes(evidence.workload_version)) return "";
+  const number = (field, divisor = 1) => (Number(evidence[field] || 0) / divisor).toFixed(2);
+  const memory = evidence.workload_version >= 2
+    ? ` · 峰值持有 ${number("peak_live_bytes", 1048576)} MiB · 申请 ${number("allocation_count")} 次 / 释放 ${number("free_count")} 次 · 申请 ${number("achieved_allocation_mib_per_second")} MiB/s · 逻辑读写 ${number("achieved_logical_mib_per_second")} MiB/s · 分配耗时 ${number("allocation_time_ms")} ms`
+    : "";
+  return `<p class="fault-workload-evidence">${escapeHtml(evidence.execution_thread || "")} · 工作耗时 ${number("work_time_ms")} ms · 最大单次 ${number("max_operation_ms")} ms${memory} · ${evidence.stopped && evidence.released && !evidence.failed ? "工作已停止，资源已释放" : "恢复待确认"}</p>`;
+}
+
+function formatFaultWorkloadRequest(fault) {
+  const workload = fault?.workload;
+  if (!workload) return `请求强度 ${Number(fault?.intensity || 0).toFixed(2)}`;
+  if (fault.type === "memory_churn") return `请求：目标 ${workload.target_allocations_per_sec ?? workload.allocation_rate_per_second} 次/s，字节上限 ${workload.max_mib_per_sec ?? workload.allocation_mib_per_second} MiB/s，存活上限 ${workload.max_live_mib} MiB`;
+  if (fault.type === "memory_retention") return workload.ramp_up_seconds != null
+    ? `请求：${fault.intensity} MiB，增长 ${workload.ramp_up_seconds}s / 保持 ${workload.hold_seconds}s / 释放 ${workload.ramp_down_seconds}s`
+    : `请求：持有 ${fault.intensity} MiB，增长时间 ${workload.growth_seconds ?? "自动"} 秒`;
+  return `请求：逻辑读写 ${fault.intensity} MiB/s，每批 ${workload.chunk_bytes} 字节`;
+}
+
+function renderFaultExecutionReport(report) {
+  const labels = { completed: "已确认", limited: "已执行，未达目标", failed: "失败", confirmed: "已确认变化",
+    not_observed: "未观察到明显变化", inconclusive: "证据不足", timed_out: "停止确认超时", unconfirmed: "未确认" };
+  const execution = report.execution?.status || report.status || "inconclusive";
+  const effect = report.performance_observation?.status || "inconclusive";
+  const recovery = report.recovery?.status || "unconfirmed";
+  const duration = (value) => value == null || !Number.isFinite(Number(value)) ? "—" : Number(value).toFixed(3);
+  const limits = Object.keys(report.execution?.limited_reasons || {}).join("、");
+  return `<section class="fault-execution-report"><b>${escapeHtml(report.fault_id || "故障")}</b>
+    <p>${escapeHtml(formatFaultWorkloadRequest(report.requested))}</p>
+    <div class="fault-meta-grid"><div><span>注入执行</span><strong>${escapeHtml(labels[execution] || execution)}</strong></div>
+      <div><span>性能影响</span><strong>${escapeHtml(labels[effect] || effect)}</strong></div>
+      <div><span>恢复确认</span><strong>${escapeHtml(labels[recovery] || recovery)}</strong></div></div>
+    <p>实际负载 ${duration(report.actual?.duration_seconds)}s · 停止确认 ${duration(report.recovery?.stop_confirmation_seconds)}s${limits ? ` · 受限原因 ${escapeHtml(limits)}` : ""}</p>
+    ${report.recovery?.confirmed_after_deadline ? "<p>资源已在超时后释放；本次停止仍判定为超时失败。</p>" : ""}
+    ${formatFaultWorkloadEvidence(report.actual)}
+    <details><summary>查看独立性能观测</summary><pre>${escapeHtml(JSON.stringify(report.performance_observation || {}, null, 2))}</pre></details>
+  </section>`;
 }
 
 function defaultChaosClientRole() {
@@ -4126,13 +4253,15 @@ function renderChaosFaultChain() {
     if (!isNetwork && !targetOptions.some(([value]) => value === fault.target_role_id)) {
       fault.target_role_id = targetOptions[0]?.[0] || defaultChaosClientRole();
     }
-    const strength = config.field ? `
+    const strength = fault.workload && fault.type === "memory_churn"
+      ? `<label><span>分配量上限</span><div class="fault-input-unit"><input type="number" min="0.001" max="512" value="${Number(fault.workload.max_mib_per_sec ?? fault.workload.allocation_mib_per_second ?? 64)}" data-workload-field="max_mib_per_sec" /><em>MiB/s</em></div></label>`
+      : config.field ? `
       <label><span>${escapeHtml(config.strengthLabel)}</span><div class="fault-input-unit"><input type="number" min="${Number(config.min ?? 1)}" max="${Number(config.max)}" step="${Number(config.step || 1)}" value="${Number(fault[config.field] ?? config.value)}" data-fault-field="${escapeHtml(config.field)}" /><em>${escapeHtml(config.unit)}</em></div></label>` : `
       <div class="chaos-disconnect-note"><b>完全中断游戏网络</b><span>持续时间结束后自动恢复连接流量</span></div>`;
     const routingField = isNetwork
       ? `<label><span>作用方向</span><select data-fault-field="direction">${directionOptions.map(([value, label]) => `<option value="${value}">${label}</option>`).join("")}</select></label>`
       : `<label><span>目标角色</span><select data-fault-field="target_role_id">${targetOptions.map(([value, label]) => `<option value="${escapeHtml(value)}">${escapeHtml(label)}</option>`).join("")}</select></label>`;
-    const patternField = !isNetwork ? `<label><span>故障形态</span><select data-fault-field="pattern">${config.patterns.map((value) => `<option value="${escapeHtml(value)}">${escapeHtml(({ sustained: "持续", burst: "周期突发", ramp: "渐进增强", step: "瞬时驻留", growth: "渐进增长", recover: "增长后释放" })[value] || value)}</option>`).join("")}</select></label>` : "";
+    const patternField = !isNetwork && !(fault.type === "memory_retention" && fault.workload?.ramp_up_seconds != null) ? `<label><span>故障形态</span><select data-fault-field="pattern">${config.patterns.map((value) => `<option value="${escapeHtml(value)}">${escapeHtml(({ sustained: "持续", burst: "周期突发", ramp: "渐进增强", step: "瞬时驻留", growth: "渐进增长", recover: "增长后释放" })[value] || value)}</option>`).join("")}</select></label>` : "";
     const assetField = config.requiresAsset ? `<label class="chaos-node-field-wide"><span>软资源路径</span><input data-fault-field="asset_path" value="${escapeHtml(fault.asset_path || "")}" placeholder="/Game/.../Asset.Asset" /></label>` : "";
     const orderingNote = config.mustBeFirst ? `<p class="chaos-order-note">冷加载属于启动前置条件，只能绑定到第 0 个回放动作。</p>` : "";
     return `<article class="chaos-fault-node" data-fault-index="${index}">
@@ -4148,6 +4277,7 @@ function renderChaosFaultChain() {
           ${patternField}
           <label><span>收敛阈值</span><div class="fault-input-unit"><input type="number" min="10" max="10000" step="10" value="${Number(fault.max_position_error_2d)}" data-fault-field="max_position_error_2d" /><em>uu</em></div></label>
           ${assetField}
+          ${renderFaultWorkloadFields(fault.type, fault.workload)}
         </div></details>
     </article>`;
   }).join("");
@@ -4282,9 +4412,9 @@ function renderChaosPlan(plan) {
       <article><span>动作</span><strong>${actions.length}</strong></article>
       <article><span>断言</span><strong>${assertions.length}</strong></article>
     </div>
-    <div class="chaos-plan-meta"><span>总时长 ${Number(plan.total_duration_seconds || 0).toFixed(1)} 秒</span><code>${escapeHtml(plan.digest || "")}</code></div>
+    <div class="chaos-plan-meta"><span>总时长 ${Number(plan.total_duration_seconds || 0).toFixed(1)} 秒</span><details><summary>计划标识</summary><code>${escapeHtml(plan.digest || "")}</code></details></div>
     <ol class="chaos-timeline-list">
-      ${timelineFaults.map((fault) => `<li><b>${escapeHtml(fault.id)}</b><span>${escapeHtml(chaosFaultTypes[fault.type]?.label || fault.type)} · ${escapeHtml(fault.detail)} · ${escapeHtml(fault.provider)}</span><small>${fault.start.toFixed(1)}s → ${(fault.start + fault.duration).toFixed(1)}s</small></li>`).join("")}
+      ${timelineFaults.map((fault) => `<li><b>${escapeHtml(chaosFaultTypes[fault.type]?.label || fault.type)}</b><span>${escapeHtml(({ bidirectional: "双向链路", source_to_target: "客户端 → 服务器", target_to_source: "服务器 → 客户端", windows_client: "Windows Client", android_client: "Android Client", server: "Dedicated Server" })[fault.detail] || fault.detail)} · ${escapeHtml(fault.provider)}</span><small>${fault.start.toFixed(1)}s → ${(fault.start + fault.duration).toFixed(1)}s</small></li>`).join("")}
     </ol>`;
 }
 
@@ -4358,11 +4488,12 @@ function renderChaosRuns(runs) {
       const config = chaosFaultTypes[receipt.fault_type] || { label: receipt.fault_type };
       const intensity = Number(receipt.started_event?.actual_intensity || 0);
       const stopped = receipt.stopped_event || {};
+      const workloadHtml = formatFaultWorkloadEvidence(stopped.workload_evidence);
       const diskEvidence = receipt.fault_type === "disk_io"
         ? ` · 累计同步读写 ${(Number(stopped.processed_bytes || 0) / 1048576).toFixed(1)} MB / ${Number(stopped.operation_count || 0)} 次操作`
         : "";
-      const churnEvidence = receipt.fault_type === "memory_churn"
-        ? ` · 累计分配/释放 ${(Number(stopped.processed_bytes || 0) / 1048576).toFixed(1)} MB / ${Number(stopped.operation_count || 0)} 次操作`
+      const churnEvidence = receipt.fault_type === "memory_churn" && !stopped.workload_evidence
+        ? ` · 分配/释放 ${Number(stopped.operation_count || 0)} 次操作（旧协议）`
         : "";
       const gcEvidence = receipt.fault_type === "forced_gc"
         ? ` · 实际完成 ${Number(stopped.operation_count || 0)} 次 GC`
@@ -4377,7 +4508,10 @@ function renderChaosRuns(runs) {
         ? " · 游戏内提示已广播"
         : "";
       const capabilityVerified = receipt.capabilities?.[receipt.fault_type] === true ? " · 运行时能力已确认" : "";
-      return `<li><b>${escapeHtml(config.label || receipt.fault_type)}</b><span>${escapeHtml(item.role_id || "目标角色")} · 实际强度 ${intensity.toFixed(2)}${diskEvidence}${churnEvidence}${gcEvidence}${hitchEvidence}${timeEvidence}${overlayEvidence}${capabilityVerified} · ${receipt.restored ? "已恢复" : "恢复失败"}</span></li>`;
+      const strengthText = stopped.workload_evidence?.workload_version >= 2 && receipt.fault_type === "memory_churn"
+        ? `分配预算 ${Number(receipt.requested_fault?.workload?.max_mib_per_sec ?? receipt.requested_fault?.workload?.allocation_mib_per_second ?? 64)} MiB/s`
+        : `请求强度 ${intensity.toFixed(2)}`;
+      return `<li><b>${escapeHtml(config.label || receipt.fault_type)}</b><span>${escapeHtml(item.role_id || "目标角色")} · ${strengthText}${diskEvidence}${churnEvidence}${gcEvidence}${hitchEvidence}${timeEvidence}${overlayEvidence}${capabilityVerified} · ${receipt.restored ? "已恢复" : "恢复失败"}</span>${receipt.fault_report ? renderFaultExecutionReport(receipt.fault_report) : workloadHtml}</li>`;
     }).join("");
     let networkEvidenceHtml = networkFaultResults.map((item) => {
       const applied = item.start_event?.applied_settings || {};
@@ -4415,6 +4549,9 @@ function renderChaosRuns(runs) {
       ${["cleanup_failed", "interrupted"].includes(run.status) ? `<p>本次运行使用的资源已隔离。请核实故障已撤销、游戏进程已停止，失联 Worker 已停止后，再确认恢复。</p><button type="button" class="secondary-button compact-button" data-ack-chaos-cleanup="${escapeHtml(run.id)}">确认环境恢复并解除隔离</button>` : ""}
       ${result.cleanup_acknowledgement ? `<p>恢复记录：${escapeHtml(result.cleanup_acknowledgement.note)} · ${escapeHtml(result.cleanup_acknowledgement.at)}</p>` : ""}
       ${result.missing_assertions?.length ? `<p>未执行断言：${escapeHtml(result.missing_assertions.join("、"))}</p>` : ""}
+      ${result.missing_network_business_evidence?.length ? `<p>业务链路证据不足：${escapeHtml(result.missing_network_business_evidence.join("、"))}。需要覆盖故障窗口的录制回放及恢复后的权威状态对照。</p>` : ""}
+      ${result.short_faults?.length ? `<p>实际故障时长不足：${escapeHtml(result.short_faults.join("、"))}</p>` : ""}
+      ${result.short_control_windows?.length ? `<p>对照观察窗口时长不足：${escapeHtml(result.short_control_windows.join("、"))}</p>` : ""}
       ${failedAssertions.length ? `<details open><summary>失败断言与原因</summary><ul>${failedAssertions.map((item) => `<li><b>${escapeHtml(item.assertion_id)}</b><span>${escapeHtml(item.phase || "")} · ${escapeHtml(item.fault_id || "全局")} · ${escapeHtml(item.metric || "")}：期望 ${escapeHtml(JSON.stringify(item.expected))}，实际 ${escapeHtml(JSON.stringify(item.actual))} · ${escapeHtml(item.error || "不满足预期")}${item.sample_count ? ` · ${Number(item.sample_count)} 次采样 / ${Number(item.elapsed_seconds || 0).toFixed(2)} 秒` : ""}</span></li>`).join("")}</ul></details>` : ""}
       ${(result.assertion_results || []).some((item) => item.sample_count) ? `<details><summary>采样与恢复判定</summary><ul>${result.assertion_results.filter((item) => item.sample_count).map((item) => `<li><b>${escapeHtml(item.assertion_id)}</b><span>${Number(item.sample_count)} 次采样 · 耗时 ${Number(item.elapsed_seconds || 0).toFixed(2)} 秒 · 持续稳定 ${Number(item.stable_seconds || 0).toFixed(2)} 秒 · ${item.passed ? "通过" : "失败"}</span></li>`).join("")}</ul></details>` : ""}
       ${hasActionEvidence ? `<details><summary>动作与故障证据</summary><ul>${replayEvidence.action_count ? `<li><b>${escapeHtml(replayEvidence.recording_name || replayEvidence.recording_id || "录制回放")}</b><span>${Number(replayEvidence.action_count)} 个动作 · ${Number(replayEvidence.duration_seconds || 0).toFixed(1)} 秒 · ${replayEvidence.completed_event ? "已完成" : "执行中"}</span></li>` : ""}${performanceEvidenceHtml}${Number.isFinite(Number(movementEvidence.displacement_2d)) ? `<li><b>人物移动</b><span>故障中位移 ${Number(movementEvidence.displacement_2d).toFixed(1)}，最低要求 ${Number(movementEvidence.minimum_displacement_2d || 0).toFixed(1)}</span></li>` : ""}${Number.isFinite(Number(authorityDuring.position_error_2d)) ? `<li><b>故障中预测偏差</b><span>客户端与服务器相差 ${Number(authorityDuring.position_error_2d).toFixed(1)} Unreal 单位（仅记录，不判失败）</span></li>` : ""}${Number.isFinite(Number(authorityRecovery.position_error_2d)) ? `<li><b>服务器权威收敛</b><span>恢复后误差 ${Number(authorityRecovery.position_error_2d).toFixed(1)} / 阈值 ${Number(authorityRecovery.max_position_error_2d || 0).toFixed(1)} · ${authorityRecovery.passed ? "已收敛" : "未收敛"}</span></li>` : ""}${networkEvidenceHtml}${hasNetworkEvidence ? `<li><b>纠偏可视化</b><span>客户端已启用 UE p.NetShowCorrections，游戏画面会显示网络位置修正标记</span></li>` : ""}</ul></details>` : ""}
@@ -4438,7 +4575,7 @@ function updateChaosRecordingOptions() {
     && recording.network_compatible !== false
   );
   els.chaosRecording.innerHTML = [
-    '<option value="">不回放动作（仅状态探测）</option>',
+    '<option value="">不回放动作（仅状态探测，结果无法判断）</option>',
     ...compatible.map((recording) => `<option value="${escapeHtml(recording.id)}">${escapeHtml(recording.name)} · ${recording.action_count} 动作 · Bot ${recording.bot_count ?? 0}</option>`),
   ].join("");
   if (compatible.some((recording) => recording.id === selected)) {
@@ -4622,11 +4759,20 @@ function renderLoadTestRuns(runs) {
   };
   const confidenceLabels = { high: "高", medium: "中", low: "低", none: "无" };
   const behaviorLabels = { movement: "联网移动", scripted_combat: "联网脚本战斗", autonomous_combat: "联网自主战斗", mixed: "移动 + 联网自主战斗", custom: "自定义行为" };
-  els.loadTestRunList.innerHTML = latestLoadTestRuns.map((run) => {
+  els.loadTestRunList.innerHTML = latestLoadTestRuns.map((run, index) => {
     const summary = run.summary || {};
     const definition = run.config_snapshot?.definition || {};
     const topology = summary.topology || definition.topology || {};
     const active = ["queued", "running"].includes(run.status);
+    const connectivity = (summary.purpose || run.config_snapshot?.purpose) === "connectivity";
+    const behaviorValidation = (summary.purpose || run.config_snapshot?.purpose) === "behavior_validation";
+    const blocked = summary.failure_stage === "preflight" && run.status === "failed";
+    const verified = connectivity && summary.connection_verified === true;
+    const inconclusive = run.status === "completed" && run.execution_source === "real" && !summary.passed;
+    const resultLabel = blocked ? "环境未就绪" : verified ? "连接验证通过" : behaviorValidation && summary.behavior_verified ? "真实负载验证通过" : inconclusive ? (summary.official ? "已找到容量边界" : behaviorValidation ? "部分阶段未达标" : "证据不足") : run.status === "completed" && run.execution_source === "simulated" ? "模拟完成" : run.status === "completed" && summary.passed ? "容量达标" : loadStatusLabels[run.status] || run.status;
+    const variant = blocked || inconclusive ? "blocked" : verified || summary.passed ? "passed" : run.status;
+    const stamp = new Date(run.started_at || run.created_at || "");
+    const timestamp = Number.isNaN(stamp.getTime()) ? "" : stamp.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
     const phases = (run.phases || []).map((phase) => {
       const metrics = phase.metrics || {};
       const actual = metrics.max_active_users == null ? "—" : metrics.max_active_users;
@@ -4636,11 +4782,23 @@ function renderLoadTestRuns(runs) {
       const shotEvidence = confirmedShots == null ? "" : ` · 确认开火 ${Number(confirmedShots).toFixed(0)}`;
       const observedDamage = metrics.node_metrics?.target_damage_observed_count?.total;
       const damageEvidence = observedDamage == null ? "" : ` · 观察到目标掉血 ${Number(observedDamage).toFixed(0)}`;
-      return `<li><strong>${escapeHtml(phase.name)}</strong><span>${Number(phase.target_users)} 目标 / ${actual === "—" ? "—" : Number(actual)} 实际</span><span>行为 ${escapeHtml(actionRate)} · 就绪 P95 ${escapeHtml(p95)}${shotEvidence}${damageEvidence}</span><b class="status ${escapeHtml(phase.status)}">${escapeHtml(loadStatusLabels[phase.status] || phase.status)}</b></li>`;
+      const bridgeCount = metrics.node_metrics?.bridge_connected_bot_count?.maximum;
+      const joinedCount = metrics.node_metrics?.server_joined_bot_count?.maximum;
+      const connectionEvidence = bridgeCount == null ? "" : ` · Bridge 峰值 ${Number(bridgeCount)} / 入服峰值 ${Number(joinedCount || 0)}`;
+      return `<li><strong>${escapeHtml(phase.name)}</strong><span>${Number(phase.target_users)} 目标 / ${actual === "—" ? "—" : Number(actual)} 行为已开始${connectionEvidence}</span><span>行为 ${escapeHtml(actionRate)} · 就绪 P95 ${escapeHtml(p95)}${shotEvidence}${damageEvidence}</span><b class="status ${escapeHtml(phase.status)}">${escapeHtml(loadStatusLabels[phase.status] || phase.status)}</b></li>`;
     }).join("");
-    const capacity = summary.official
+    const metricsMissing = summary.preflight?.checks?.some((check) => check.name === "server_metrics" && check.status === "failed");
+    const outcomeTitle = metricsMissing ? "服务端指标尚未接入" : verified ? "一个真实玩家已完成入服与行为验证" : blocked ? "单 Bot 预检未通过" : behaviorValidation ? "真实 Bot 阶梯负载验证" : inconclusive ? "本次没有形成完整容量结论" : connectivity ? "单 Bot 连接验证" : run.execution_source === "simulated" ? "模拟流程验证" : "容量压测";
+    const outcomeMessage = metricsMissing ? "任务在加压前停止，没有启动 Bot。可先使用单 Bot 连接验证，接入服务端指标后再进行容量压测。" : summary.message?.startsWith("Real run did not") ? "实际入服、行为或服务端指标证据不足，请展开阶段和预检详情。" : summary.message?.startsWith("Simulated BotClient") ? "已完成模拟流程；真实容量需要使用联网 Bot 和服务端指标验证。" : summary.message || (run.execution_source === "simulated" ? "模拟数据不形成正式容量结论。" : run.status === "failed" ? "执行失败，本次没有可用容量结论；请查看错误和阶段记录。" : run.status === "canceled" ? "执行已取消。" : "运行结束后根据行为和服务端指标生成容量结论。");
+    const capacity = `<section class="load-outcome-panel is-${escapeHtml(variant)}"><span class="load-outcome-symbol" aria-hidden="true">${blocked || inconclusive ? "!" : verified || summary.passed ? "✓" : active ? "↗" : "·"}</span><div><strong>${escapeHtml(outcomeTitle)}</strong><p>${escapeHtml(outcomeMessage)}</p></div></section>` + (summary.official
       ? `<div class="load-capacity-summary"><article><span>安全容量</span><strong>${summary.safe_capacity == null ? "—" : Number(summary.safe_capacity)}</strong></article><article><span>推荐容量</span><strong>${summary.recommended_capacity == null ? "—" : Number(summary.recommended_capacity)}</strong></article><article><span>极限点</span><strong>${summary.limit_capacity == null ? "未触发" : Number(summary.limit_capacity)}</strong></article><article><span>结论可信度</span><strong>${escapeHtml(confidenceLabels[summary.confidence] || summary.confidence || "—")}</strong></article></div>`
-      : `<p class="feature-note">${escapeHtml(summary.message || (run.execution_source === "simulated" ? "模拟数据不形成正式容量结论。" : "运行结束后生成正式容量结论。"))}${summary.limit_capacity != null ? ` 已观察到证据化极限点：${Number(summary.limit_capacity)}。` : ""}</p>`;
+      : "");
+    const preflight = summary.preflight;
+    const checkLabels = { server_metrics: "服务端指标", bridge_connection: "平台 Bridge 连接", server_join: "游戏服务器入服", weapon_ready: "武器与弹药就绪", behavior_start: "行为开始", movement: "实际位移", fire: "弹药减少确认开火", autonomous_behavior_start: "自主战斗执行器启动", native_bots: "服务器原生 AI 数量", probe_cleanup: "预检 Bot 离服与回收" };
+    const checkStatuses = { passed: "通过", failed: "失败", skipped: "跳过", running: "进行中", canceled: "已取消", warning: "未接入" };
+    const preflightLine = preflight && preflight.status !== "skipped"
+      ? `<details class="feature-note"${preflight.status === "failed" ? " open" : ""}><summary>加压前预检：${escapeHtml(checkStatuses[preflight.status] || preflight.status)}</summary><ul>${(preflight.checks || []).map((check) => `<li>${escapeHtml(checkLabels[check.name] || check.name)}：${escapeHtml(checkStatuses[check.status] || check.status)}${check.detail ? ` · ${escapeHtml(check.detail)}` : ""}</li>`).join("")}${(preflight.probes || []).map((probe) => `<li>${escapeHtml(probe.room_id || probe.server_address || "单 Bot")} · ${escapeHtml(probe.bot_id || "")}<ul>${(probe.checks || []).map((check) => `<li>${escapeHtml(checkLabels[check.name] || check.name)}：${escapeHtml(checkStatuses[check.status] || check.status)}${check.detail ? ` · ${escapeHtml(check.detail)}` : ""}${check.displacement_cm != null ? ` · ${Number(check.displacement_cm).toFixed(1)} cm` : ""}</li>`).join("")}</ul></li>`).join("")}</ul></details>`
+      : "";
     const evidenceGaps = Array.isArray(summary.evidence_gaps) && summary.evidence_gaps.length
       ? `<details class="feature-note"><summary>证据缺口（${summary.evidence_gaps.length}）</summary><ul>${summary.evidence_gaps.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul></details>`
       : "";
@@ -4648,13 +4806,20 @@ function renderLoadTestRuns(runs) {
     const diagnosisLine = diagnosis
       ? `<p class="feature-note"><strong>瓶颈判断：</strong>${escapeHtml(diagnosis.primary?.headline || diagnosis.message || diagnosis.status)}</p>`
       : "";
+    const botFailures = Array.isArray(summary.bot_failures) && summary.bot_failures.length
+      ? `<details class="feature-note"><summary>Bot 失败详情（最近 ${summary.bot_failures.length} 条）</summary><ul>${summary.bot_failures.map((failure) => `<li>${escapeHtml(failure.room_id || failure.phase || "")} · ${escapeHtml(failure.bot_id)} · ${escapeHtml(failure.detail)}</li>`).join("")}</ul></details>`
+      : "";
     const roomDetails = Array.isArray(summary.rooms) && summary.rooms.length
       ? `<details class="feature-note"><summary>房间运行详情（${summary.rooms.length}）</summary><ul>${summary.rooms.map((room) => { const readiness = room.readiness_evidence === "replay_bridge_test_ready" ? "ReplayBridge 已验证 AI" : room.readiness_evidence === "replay_bridge_connected" ? "ReplayBridge 已连接" : "进程存活就绪"; const actualBots = room.actual_native_bots == null ? Number(room.native_bots || 0) : Number(room.actual_native_bots); return `<li>${escapeHtml(room.room_id)} · ${escapeHtml(room.address)} · Headless 名额 ${Number(room.headless_capacity || 0)} · 原生 AI ${actualBots} · ${readiness}</li>`; }).join("")}</ul></details>`
       : "";
     const topologyLine = topology.room_count
       ? `${Number(topology.room_count)} 房间 · Headless 上限 ${Number(topology.max_players_per_room)}/房 · 原生 AI ${Number(topology.native_bots_per_room)}/房 · ${escapeHtml(behaviorLabels[definition.behavior_mode || summary.behavior_mode] || "自定义行为")}`
       : escapeHtml(run.target_address);
-    return `<article class="load-test-run-card is-${escapeHtml(run.status)}"><header><div><strong>${escapeHtml(definition.name || run.id)}</strong><small>${topologyLine} · ${run.execution_source === "real" ? "真实 Bot" : "模拟 Bot"}</small></div><span class="status ${escapeHtml(run.status)}">${escapeHtml(loadStatusLabels[run.status] || run.status)}</span></header>${capacity}${evidenceGaps}${diagnosisLine}${roomDetails}<ol class="load-phase-list">${phases}</ol>${run.error ? `<p class="form-error">${escapeHtml(run.error)}</p>` : ""}<footer><code>${escapeHtml(run.id)}</code>${active ? `<button class="secondary-button" type="button" data-cancel-load-run="${escapeHtml(run.id)}">取消压测</button>` : ""}</footer></article>`;
+    const technical = `<details class="load-technical-details"><summary>错误与产物目录</summary>${run.error ? `<pre>${escapeHtml(run.error)}</pre>` : ""}<code>${escapeHtml(run.artifact_dir || run.id)}</code></details>`;
+    const phaseDetails = phases ? `<details class="load-stage-details"${active && !blocked ? " open" : ""}><summary>加压阶段 <span>${(run.phases || []).length} 个阶段</span></summary><ol class="load-phase-list">${phases}</ol></details>` : "";
+    const purposeLabel = connectivity ? "连接验证" : behaviorValidation ? "真实负载验证" : "容量压测";
+    const card = `<article class="load-test-run-card is-${escapeHtml(variant)}"><header><div><div class="load-run-eyebrow"><span>${purposeLabel}</span><time>${escapeHtml(timestamp)}</time></div><strong>${escapeHtml(definition.name || run.id)}</strong><small>${topologyLine} · ${run.execution_source === "real" ? "真实 Bot" : "模拟 Bot"}</small></div><span class="load-result-badge is-${escapeHtml(variant)}">${escapeHtml(resultLabel)}</span></header>${capacity}${preflightLine}${phaseDetails}<div class="load-run-evidence">${evidenceGaps}${diagnosisLine}${botFailures}${roomDetails}${technical}</div><footer><code title="${escapeHtml(run.id)}">${escapeHtml(run.id.slice(0, 8))}</code>${active ? `<button class="secondary-button" type="button" data-cancel-load-run="${escapeHtml(run.id)}">取消${connectivity ? "验证" : "压测"}</button>` : `<span class="load-run-finished">${purposeLabel}记录</span>`}</footer></article>`;
+    return index === 0 || active ? card : `<details class="load-history-record"><summary><div><strong>${escapeHtml(definition.name || run.id)}</strong><span>${escapeHtml(timestamp)} · ${purposeLabel}</span></div><span class="load-result-badge is-${escapeHtml(variant)}">${escapeHtml(resultLabel)}</span></summary>${card}</details>`;
   }).join("");
 }
 
@@ -4701,6 +4866,64 @@ function updateLoadTestLiveSummary() {
   [...els.loadTestLiveSummary.querySelectorAll("strong")].forEach((item, index) => {
     item.textContent = String(values[index]);
   });
+  if (els.loadTestRampPreview) {
+    const total = Math.max(1, durations.reduce((sum, duration) => sum + duration, 0));
+    const maximum = Math.max(1, ...targets);
+    let elapsed = 0;
+    const points = [[32, 88]];
+    targets.forEach((target, index) => {
+      elapsed += durations[index];
+      points.push([32 + elapsed / total * 450, 88 - target / maximum * 65]);
+    });
+    const line = points.map((point, index) => `${index ? "L" : "M"}${point[0].toFixed(1)},${point[1].toFixed(1)}`).join(" ");
+    els.loadTestRampPreview.innerHTML = `<svg viewBox="0 0 510 112" role="img" aria-label="预计 ${total} 秒，峰值 ${maximum} 个玩家"><line x1="32" y1="23" x2="482" y2="23" class="load-chart-grid"/><line x1="32" y1="55" x2="482" y2="55" class="load-chart-grid"/><line x1="32" y1="88" x2="482" y2="88" class="load-chart-grid"/><path d="${line} L482,88 L32,88 Z" class="load-chart-area"/><path d="${line}" class="load-chart-line"/>${points.slice(1).map((point) => `<circle cx="${point[0].toFixed(1)}" cy="${point[1].toFixed(1)}" r="3" class="load-chart-point"/>`).join("")}<text x="19" y="27" text-anchor="end">${maximum}</text><text x="19" y="92" text-anchor="end">0</text><text x="32" y="106">0s</text><text x="482" y="106" text-anchor="end">${total}s</text></svg>`;
+  }
+}
+
+function syncLoadTestRunButtons() {
+  if (els.loadTestConnectivityBtn) els.loadTestConnectivityBtn.disabled = loadSubmissionBusy || !loadEnvironment?.connectivity_ready;
+  if (els.loadTestCapacityBtn) {
+    els.loadTestCapacityBtn.disabled = loadSubmissionBusy || (
+      els.loadTestExecutor?.value === "unreal_headless" && els.loadTestExecute?.checked && (!loadEnvironment?.connectivity_ready || (!loadEnvironment?.capacity_ready && !loadEnvironment?.supports_behavior_validation))
+    );
+    els.loadTestCapacityBtn.textContent = !els.loadTestExecute?.checked ? "保存压测计划" : els.loadTestExecutor?.value !== "unreal_headless" ? "创建模拟任务" : loadEnvironment?.capacity_ready ? "创建容量压测" : "创建真实负载测试";
+  }
+}
+
+async function refreshLoadTestEnvironment() {
+  if (!els.loadTestEnvironmentChecks) return null;
+  const generation = ++loadEnvironmentGeneration;
+  loadEnvironment = null;
+  syncLoadTestRunButtons();
+  els.loadTestEnvironmentStatus.textContent = "正在检查当前配置…";
+  try {
+    const definition = readLoadTestDefinition();
+    definition.executor = "unreal_headless";
+    const result = await getJson("/api/load-testing/environment", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(definition),
+    });
+    if (generation !== loadEnvironmentGeneration) return null;
+    loadEnvironment = result;
+    const labels = { ready: "已准备", missing: "未准备", warning: "待验证" };
+    els.loadTestEnvironmentChecks.innerHTML = (result.checks || []).map((check) => `<article class="load-environment-item is-${escapeHtml(check.state)}"><div><i aria-hidden="true">${check.state === "ready" ? "✓" : check.state === "missing" ? "!" : "·"}</i><strong>${escapeHtml(check.label)}</strong><span>${escapeHtml(labels[check.state] || "待检查")}</span></div><p>${escapeHtml(check.message)}</p></article>`).join("");
+    els.loadTestEnvironmentStatus.textContent = result.capacity_ready ? "可以创建容量压测；启动时会再次验证实际入服和指标。" : result.connectivity_ready ? "可以验证连接或运行真实负载测试；正式容量结论需要服务端指标。" : "请先处理下方未准备项。";
+    syncLoadTestRunButtons();
+    return result;
+  } catch (error) {
+    if (generation !== loadEnvironmentGeneration) return null;
+    const oldBackend = /404|Not Found/i.test(error.message);
+    els.loadTestEnvironmentStatus.textContent = oldBackend ? "后端尚未加载新功能，请重启后端后重新检查。" : "环境检查不可用，请检查后端连接或场景配置。";
+    els.loadTestEnvironmentChecks.innerHTML = `<p class="load-environment-error">${oldBackend ? "重启后端后可使用单 Bot 连接验证。" : escapeHtml(error.message)}</p>`;
+    return null;
+  }
+}
+
+function scheduleLoadTestEnvironment() {
+  loadEnvironment = null;
+  ++loadEnvironmentGeneration;
+  syncLoadTestRunButtons();
+  clearTimeout(loadEnvironmentTimer);
+  loadEnvironmentTimer = setTimeout(refreshLoadTestEnvironment, 650);
 }
 
 function addLoadTestPhase() {
@@ -4721,6 +4944,10 @@ els.loadTestTopologyMode?.addEventListener("change", syncLoadTestTopologyControl
 els.loadTestRoomCount?.addEventListener("input", syncLoadTestTopologyControls);
 els.loadTestBehavior?.addEventListener("change", updateLoadTestBehaviorControls);
 els.loadTestForm?.addEventListener("input", updateLoadTestLiveSummary);
+els.loadTestForm?.addEventListener("input", scheduleLoadTestEnvironment);
+els.loadTestForm?.addEventListener("change", scheduleLoadTestEnvironment);
+els.loadTestEnvironmentRefresh?.addEventListener("click", refreshLoadTestEnvironment);
+els.loadTestConnectivityBtn?.addEventListener("click", () => submitLoadTestRun("connectivity"));
 els.loadTestAddPhase?.addEventListener("click", addLoadTestPhase);
 els.loadTestPhaseRows?.addEventListener("click", (event) => {
   const button = event.target.closest("[data-remove-load-phase]");
@@ -4734,6 +4961,7 @@ els.loadTestPhaseRows?.addEventListener("click", (event) => {
 });
 updateLoadTestBehaviorControls();
 syncLoadTestTopologyControls();
+void refreshLoadTestEnvironment();
 
 els.loadTestValidateBtn?.addEventListener("click", async () => {
   els.loadTestValidateBtn.disabled = true;
@@ -4746,13 +4974,26 @@ els.loadTestValidateBtn?.addEventListener("click", async () => {
   }
 });
 
-els.loadTestForm?.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const submit = els.loadTestForm.querySelector('[type="submit"]');
-  submit.disabled = true;
+async function submitLoadTestRun(purpose = "capacity") {
+  if (loadSubmissionBusy) return;
+  loadSubmissionBusy = true;
+  syncLoadTestRunButtons();
   els.loadTestBuilderStatus.textContent = "正在校验并保存场景…";
   try {
-    const definition = await validateLoadTestDefinition();
+    const definition = readLoadTestDefinition();
+    if (purpose === "connectivity") definition.executor = "unreal_headless";
+    const execute = purpose === "connectivity" || els.loadTestExecute.checked;
+    if (definition.executor === "unreal_headless" && execute) {
+      const environment = await refreshLoadTestEnvironment();
+      if (!environment || !environment.supports_connectivity || !environment.connectivity_ready) {
+        throw new Error(purpose === "connectivity" ? "连接环境尚未准备，请查看顶部检查结果。" : "正式容量压测环境尚未准备，可先使用单 Bot 连接验证。");
+      }
+      if (purpose === "capacity" && !environment.capacity_ready) {
+        if (!environment.supports_behavior_validation) throw new Error("后端尚未加载真实负载测试，请重启后端。");
+        purpose = "behavior_validation";
+      }
+    }
+    await getJson("/api/load-testing/scenarios/validate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(definition) });
     const scenario = await getJson("/api/load-testing/scenarios", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -4763,20 +5004,27 @@ els.loadTestForm?.addEventListener("submit", async (event) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         scenario_id: scenario.id,
-        execute: els.loadTestExecute.checked,
+        execute,
         priority: 50,
         dispatch_mode: els.loadTestDispatch.value,
+        purpose,
       }),
     });
-    els.loadTestBuilderStatus.textContent = els.loadTestExecute.checked
-      ? `已创建任务 ${run.id}，等待 LoadNode 启动 BotClient。`
+    els.loadTestBuilderStatus.textContent = execute
+      ? `${purpose === "connectivity" ? "已创建单 Bot 连接验证" : "已创建容量压测"}，结果将在右侧运行记录中更新。`
       : `已保存场景 v${scenario.version} 和计划 ${run.id}。`;
     await refresh();
   } catch (error) {
     els.loadTestBuilderStatus.textContent = `创建失败：${error.message}`;
   } finally {
-    submit.disabled = false;
+    loadSubmissionBusy = false;
+    syncLoadTestRunButtons();
   }
+}
+
+els.loadTestForm?.addEventListener("submit", (event) => {
+  event.preventDefault();
+  void submitLoadTestRun();
 });
 
 els.loadTestRunList?.addEventListener("click", async (event) => {
@@ -4793,6 +5041,7 @@ els.loadTestRunList?.addEventListener("click", async (event) => {
 });
 
 async function refresh() {
+  void refreshServiceConnections();
   const [
     devices,
     runs,
@@ -4996,7 +5245,8 @@ window.addEventListener("hashchange", () => {
     activeExecutionRunId = params.get("run") || activeExecutionRunId;
     renderExecutionRunSelection();
   }
-  if (viewMeta[viewName]) switchView(viewName);
+  if (viewMeta[viewName] || ["agent", "test-design"].includes(viewName)) switchView(viewName);
+  if (viewName === "test-generation") setGenerationStage(params.get("stage"), false);
 });
 
 els.form.addEventListener("submit", async (event) => {
@@ -5759,7 +6009,7 @@ els.recompileTimelineBtn.addEventListener("click", async () => {
 
 applyAgentLlmConfig(loadAgentLlmConfig());
 applyTestDesignLlmConfig(loadAgentLlmConfig());
-void loadLatestTestDesignJob();
+initializeGenerationWorkspace();
 
 els.testDesignProviderInput?.addEventListener("change", () => {
   const preset = AGENT_LLM_PROVIDER_PRESETS[els.testDesignProviderInput.value] || AGENT_LLM_PROVIDER_PRESETS.qwen;
@@ -5769,9 +6019,9 @@ els.testDesignProviderInput?.addEventListener("change", () => {
 
 els.testDesignForm?.addEventListener("submit", async (event) => {
   event.preventDefault();
-  const llm = readTestDesignLlmConfig();
+  const llm = persistAgentLlmConfig();
   if (!llm.api_key) {
-    alert("请配置测试设计使用的 LLM API Key。");
+    alert("请配置测试用例生成使用的 LLM API Key。");
     els.testDesignApiKeyInput.focus();
     return;
   }
@@ -5780,9 +6030,15 @@ els.testDesignForm?.addEventListener("submit", async (event) => {
   els.testDesignGenerateBtn.textContent = "正在创建";
   els.testDesignResults.innerHTML = "";
   els.testDesignConfirmations.innerHTML = "";
-  els.testDesignProgress.innerHTML = '<p class="step">正在创建测试设计任务...</p>';
+  els.testDesignProgress.innerHTML = '<p class="step">正在创建用例生成任务...</p>';
   saveAgentLlmConfig(llm);
   try {
+    els.testDesignProgress.innerHTML = '<p class="step">正在检测模型连接与配置...</p>';
+    await getJson("/api/test-design/llm/preflight", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(llm),
+    });
     const job = await getJson("/api/test-design/jobs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -5792,13 +6048,15 @@ els.testDesignForm?.addEventListener("submit", async (event) => {
         source_type: "text",
         target_platforms: els.testDesignPlatformInput.value.split(",").map((item) => item.trim()).filter(Boolean),
         generation_policy: {
+          input_mode: els.testDesignForm.querySelector('[name="generation_input_mode"]:checked')?.value || "quick",
           strategy,
           max_concurrency: Number(els.testDesignConcurrencyInput.value || 3),
           max_attempts_per_stage: 2,
           enable_independent_review: Boolean(els.testDesignReviewerInput.checked),
           enable_specialist_generators: true,
           enable_second_candidate: false,
-          token_budget: 200000,
+          token_budget: Number(els.testDesignTokenBudgetInput.value || 200000),
+          max_duration_seconds: Number(els.testDesignDurationInput.value || 3600),
           fail_fast: false,
           stage_models: {},
         },
@@ -5806,12 +6064,13 @@ els.testDesignForm?.addEventListener("submit", async (event) => {
       }),
     });
     activeTestDesignJobId = job.id;
+    void loadGenerationHistory();
     renderTestDesignJob(job);
     await pollTestDesignJob(job.id);
   } catch (error) {
     els.testDesignProgress.innerHTML = `<p class="agent-validation-errors">创建失败：${escapeHtml(error.message)}</p>`;
     els.testDesignGenerateBtn.disabled = false;
-    els.testDesignGenerateBtn.textContent = "生成测试设计";
+    els.testDesignGenerateBtn.textContent = "生成测试用例";
   }
 });
 
@@ -5837,6 +6096,8 @@ els.testDesignConfirmations?.addEventListener("submit", async (event) => {
 });
 
 els.testDesignResults?.addEventListener("click", async (event) => {
+  const editButton = event.target.closest("[data-edit-design-case]");
+  if (editButton) { openGenerationCaseEditor(editButton.dataset.editDesignCase); return; }
   const batchButton = event.target.closest("[data-test-design-batch]");
   const automationButton = event.target.closest("[data-create-design-automation]");
   if (batchButton) {
@@ -5845,16 +6106,21 @@ els.testDesignResults?.addEventListener("click", async (event) => {
       alert("请先选择至少一条测试用例。");
       return;
     }
+    const hasReviewError = batchButton.dataset.testDesignBatch === "approve" && latestTestDesignReviewIssues.some(
+      (issue) => issue.severity === "error" && (!issue.case_id || caseIds.includes(issue.case_id)),
+    );
+    const comment = hasReviewError ? window.prompt("选中用例存在独立审查错误。请先修复，或填写人工覆盖理由：", "") : "";
+    if (hasReviewError && !comment?.trim()) return;
     batchButton.disabled = true;
     try {
       await getJson("/api/test-design/cases/batch-review", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ case_ids: caseIds, decision: batchButton.dataset.testDesignBatch, comment: "前端批量评审" }),
+        body: JSON.stringify({ case_ids: caseIds, decision: batchButton.dataset.testDesignBatch, comment: comment || "" }),
       });
       const job = await getJson(`/api/test-design/jobs/${encodeURIComponent(activeTestDesignJobId)}`);
       renderTestDesignJob(job);
-      await loadTestDesignResults(activeTestDesignJobId);
+      await loadTestDesignResults(activeTestDesignJobId, job);
     } catch (error) {
       alert(`批量评审失败：${error.message}`);
     } finally {
@@ -5872,8 +6138,10 @@ els.testDesignResults?.addEventListener("click", async (event) => {
         body: JSON.stringify({ llm: readTestDesignLlmConfig() }),
       });
       renderAgentTask(response);
-      switchView("agent");
-      window.history.replaceState(null, "", "#agent");
+      switchView("test-generation");
+      setGenerationStage("automation");
+      watchGenerationTask(response);
+      void loadGenerationHistory();
     } catch (error) {
       alert(`Lyra TestSpec 创建失败：${error.message}`);
       automationButton.disabled = false;
@@ -5882,59 +6150,19 @@ els.testDesignResults?.addEventListener("click", async (event) => {
   }
 });
 
-els.agentConfigBtn.addEventListener("click", () => {
-  const isHidden = els.agentConfigPanel.hidden;
-  els.agentConfigPanel.hidden = !isHidden;
-  els.agentConfigBtn.textContent = isHidden ? "收起配置" : "配置 Key / 模型";
-  if (isHidden) {
-    els.agentModelInput.focus();
-  } else {
-    persistAgentLlmConfig();
-  }
-});
-
-[els.agentApiKeyInput, els.agentModelInput, els.agentBaseUrlInput].forEach((input) => {
-  input.addEventListener("change", persistAgentLlmConfig);
-});
-
-els.agentProviderInput.addEventListener("change", applyAgentProviderPreset);
-
-els.agentForm.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  stopAgentProgressPolling();
-  agentProgressRequestToken += 1;
-  agentProgressMode = "testspec";
-  const requestToken = agentProgressRequestToken;
-  agentProgressTaskId = "";
-  agentProgressStartedAt = Date.now();
-  els.agentGenerateBtn.disabled = true;
-  els.agentGenerateBtn.textContent = "生成中";
-  els.agentTaskDetail.innerHTML = '<p class="step">正在检索参考材料，并让 LLM 规划测试规格...</p>';
-  openAgentProgressModal();
-  renderAgentProgress(null);
+els.testDesignProgress?.addEventListener("click", async (event) => {
+  const retryButton = event.target.closest("[data-test-design-retry]");
+  if (!retryButton) return;
+  retryButton.disabled = true;
   try {
-    const platforms = els.agentPlatformInput.value.split(",").map((item) => item.trim()).filter(Boolean);
-    const llmConfig = persistAgentLlmConfig();
-    const response = await getJson("/api/agent/generate-testspec-async", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        message: els.agentMessageInput.value,
-        target_platforms: platforms,
-        context: {
-          llm: llmConfig,
-        },
-      }),
+    await getJson(`/api/test-design/jobs/${encodeURIComponent(retryButton.dataset.testDesignRetry)}/retry-partial`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ llm: readTestDesignLlmConfig() }),
     });
-    renderAgentTask(response);
-    agentProgressTaskId = response.task.id;
-    renderAgentProgress(response);
-    await pollAgentProgress(response.task.id, requestToken);
+    await pollTestDesignJob(retryButton.dataset.testDesignRetry);
   } catch (error) {
-    els.agentTaskDetail.innerHTML = `<p class="step">测试规格生成失败：${escapeHtml(error.message)}</p>`;
-    renderAgentProgress(null, `测试规格生成失败：${error.message}`);
-    els.agentGenerateBtn.disabled = false;
-    els.agentGenerateBtn.textContent = "生成测试规格";
+    alert(`局部重试失败：${error.message}`);
+    retryButton.disabled = false;
   }
 });
 
@@ -5959,11 +6187,12 @@ els.agentTaskDetail.addEventListener("click", async (event) => {
       const response = await getJson(`/api/agent/tasks/${taskId}/approve-testspec`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ testspec: collectReviewedTestSpec(), review_comments: [] }),
+        body: JSON.stringify({ testspec: collectReviewedTestSpec(), review_comments: [], llm: persistAgentLlmConfig() }),
       });
       agentProgressRequestToken += 1;
       stopAgentProgressPolling();
       renderAgentTask(response);
+      watchGenerationTask(response);
       renderAgentProgress(response);
       return;
     }
@@ -5975,6 +6204,7 @@ els.agentTaskDetail.addEventListener("click", async (event) => {
         body: JSON.stringify({ user_feedback: feedback, testspec: collectReviewedTestSpec(), llm: persistAgentLlmConfig() }),
       });
       renderAgentTask(response);
+      watchGenerationTask(response);
       return;
     }
     if (action === "regenerate-patch") {
@@ -5989,6 +6219,7 @@ els.agentTaskDetail.addEventListener("click", async (event) => {
       agentProgressRequestToken += 1;
       stopAgentProgressPolling();
       renderAgentTask(response);
+      watchGenerationTask(response);
       renderAgentProgress(response);
       return;
     }
@@ -5998,9 +6229,10 @@ els.agentTaskDetail.addEventListener("click", async (event) => {
       const response = await getJson(`/api/agent/tasks/${taskId}/approve-patch`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ execute_build: executeBuild, execute_test: executeTest, review_comments: [] }),
+        body: JSON.stringify({ execute_build: executeBuild, execute_test: executeTest, review_comments: [], llm: persistAgentLlmConfig() }),
       });
       renderAgentTask(response);
+      watchGenerationTask(response);
       await loadAgentDrafts();
       return;
     }
@@ -6010,6 +6242,7 @@ els.agentTaskDetail.addEventListener("click", async (event) => {
         headers: { "Content-Type": "application/json" },
       });
       renderAgentTask(response);
+      watchGenerationTask(response);
     }
   } catch (error) {
     if (["approve-testspec", "regenerate-patch"].includes(action)) {
@@ -6316,6 +6549,7 @@ function updatePerformanceFaultMode() {
   const disabled = els.performanceFaultControl.value === "true";
   [els.performanceFaultType, els.performanceFaultPattern, els.performanceFaultDuration, els.performanceFaultIntensity, els.performanceFaultAsset]
     .forEach((input) => { input.disabled = disabled; });
+  els.performanceFaultWorkload?.querySelectorAll("input, select").forEach((input) => { input.disabled = disabled; });
   const form = els.performanceFaultForm;
   form?.classList.toggle("is-control-mode", disabled);
   const submit = form?.querySelector('[type="submit"]');
@@ -6335,16 +6569,41 @@ function updatePerformanceFaultPatterns() {
     render_thread_cpu: [["sustained", "持续"], ["burst", "周期突发"], ["ramp", "渐进增强"]],
     gpu: [["sustained", "持续分辨率压力"], ["ramp", "渐进分辨率压力"]],
     memory_retention: [["step", "瞬时增长并驻留"], ["growth", "渐进增长"], ["recover", "增长后恢复"]],
-    memory_churn: [["sustained", "持续（实验）"], ["burst", "突发（实验）"]],
+    memory_churn: [["sustained", "持续"], ["burst", "周期突发"]],
+    memory_bandwidth: [["sustained", "持续读写"], ["burst", "周期突发"], ["ramp", "渐进读写"]],
     synchronous_asset_load: [["sustained", "单次冷加载"]],
   };
   els.performanceFaultPattern.innerHTML = (patterns[els.performanceFaultType.value] || patterns.game_thread_cpu)
     .map(([value, label]) => `<option value="${value}">${label}</option>`).join("");
+  const type = els.performanceFaultType.value;
+  els.performanceFaultDuration.readOnly = type === "memory_retention";
+  if (els.performanceFaultPattern.closest("label")) els.performanceFaultPattern.closest("label").hidden = type === "memory_retention";
+  if (type === "memory_retention") els.performanceFaultDuration.value = "5";
+  const strengthLabels = {
+    game_thread_cpu: "每次 Tick 忙等（ms）", render_thread_cpu: "每次提交忙等（ms）",
+    gpu: "内部渲染比例（%）", memory_retention: "目标容量（MiB）",
+    memory_bandwidth: "逻辑读写预算（MiB/s）", synchronous_asset_load: "执行次数",
+  };
+  const strengthLabel = els.performanceFaultIntensity?.closest("label")?.querySelector("span");
+  if (strengthLabel) strengthLabel.textContent = `${strengthLabels[type] || "故障强度"}（可留空）`;
+  if (els.performanceFaultWorkload) {
+    els.performanceFaultWorkload.innerHTML = renderFaultWorkloadFields(type, defaultFaultWorkload(type));
+    els.performanceFaultWorkload.hidden = !defaultFaultWorkload(type);
+  }
+  if (els.performanceFaultIntensity?.closest("label")) {
+    els.performanceFaultIntensity.closest("label").hidden = type === "memory_churn";
+  }
 }
 
 els.performanceFaultType?.addEventListener("change", updatePerformanceFaultPatterns);
 updatePerformanceFaultPatterns();
 updatePerformanceFaultMode();
+
+els.performanceFaultWorkload?.addEventListener("change", () => {
+  if (els.performanceFaultType.value !== "memory_retention") return;
+  const workload = readFaultWorkloadFields(els.performanceFaultWorkload, "memory_retention", Number(els.performanceFaultSeed.value));
+  els.performanceFaultDuration.value = String(workload.ramp_up_seconds + workload.hold_seconds + workload.ramp_down_seconds);
+});
 
 function validatePerformanceFaultForm(control) {
   const requiredText = [
@@ -6364,9 +6623,15 @@ function validatePerformanceFaultForm(control) {
   if (!Number.isFinite(budget) || budget <= 1 || budget > 1000) return "帧预算必须在 1 到 1000 ms 之间";
   if (!Number.isFinite(baselineTimeout) || baselineTimeout < 5 || baselineTimeout > 120) return "稳定基线超时必须在 5 到 120 秒之间";
   if (control) return "";
+  if (els.performanceFaultType.value === "memory_retention") {
+    const workload = readFaultWorkloadFields(els.performanceFaultWorkload, "memory_retention", Number(els.performanceFaultSeed.value));
+    if ([workload.ramp_up_seconds, workload.hold_seconds, workload.ramp_down_seconds].some((value) => value == null || !Number.isFinite(value) || value < 0)) {
+      return "请填写增长、保持和释放三个阶段的时长（允许为 0）";
+    }
+  }
 
   const duration = Number(els.performanceFaultDuration.value);
-  const intensityText = els.performanceFaultIntensity.value.trim();
+  const intensityText = els.performanceFaultType.value === "memory_churn" ? "" : els.performanceFaultIntensity.value.trim();
   if (!Number.isFinite(duration) || duration < 0.25 || duration > 30) return "故障持续时间必须在 0.25 到 30 秒之间";
   if (intensityText && (!Number.isFinite(Number(intensityText)) || Number(intensityText) <= 0)) return "故障强度必须大于 0，或留空由种子生成";
   if (els.performanceFaultType.value === "synchronous_asset_load" && !els.performanceFaultAsset.value.trim()) {
@@ -6384,6 +6649,8 @@ async function followPerformanceFaultRun(runId) {
       els.performanceFaultCreateResult.textContent = `任务 ${runId} 正在排队，等待目标设备资源…`;
     } else if (run.status === "running") {
       els.performanceFaultCreateResult.textContent = `任务 ${runId} 正在准备客户端、连接 Replay Bridge 并验证稳定基线…`;
+    } else if (run.status === "recovering") {
+      els.performanceFaultCreateResult.textContent = `任务 ${runId} 正在确认停止并恢复环境…`;
     }
     if (attempt % 2 === 0 || terminal.has(run.status)) await refresh();
     if (!terminal.has(run.status)) continue;
@@ -6394,7 +6661,7 @@ async function followPerformanceFaultRun(runId) {
       throw new Error("性能故障任务已取消");
     }
     const evaluation = run.evaluation || {};
-    const validity = evaluation.experiment_validity || "inconclusive";
+    const validity = evaluation.diagnosis_validity || evaluation.experiment_validity || "inconclusive";
     if (validity !== "valid") {
       const reasons = (evaluation.validity_reasons || []).join("；") || "数据不足";
       throw new Error(`实验结果为 ${validity}：${reasons}`);
@@ -6428,7 +6695,13 @@ els.performanceFaultForm?.addEventListener("submit", async (event) => {
     duration_seconds: Number(els.performanceFaultDuration.value),
     pattern: els.performanceFaultPattern.value,
   };
-  if (els.performanceFaultIntensity.value) fault.intensity = Number(els.performanceFaultIntensity.value);
+  const workload = readFaultWorkloadFields(els.performanceFaultWorkload, fault.type, Number(els.performanceFaultSeed.value));
+  if (workload) {
+    fault.workload = workload;
+    fault.workload_version = ["memory_retention", "memory_churn"].includes(fault.type) ? 3 : 2;
+    if (fault.type === "memory_retention") fault.duration_seconds = workload.ramp_up_seconds + workload.hold_seconds + workload.ramp_down_seconds;
+  }
+  if (fault.type !== "memory_churn" && els.performanceFaultIntensity.value) fault.intensity = Number(els.performanceFaultIntensity.value);
   if (els.performanceFaultAsset.value.trim()) fault.asset_path = els.performanceFaultAsset.value.trim();
   try {
     let referenceControlId = els.performanceFaultReferenceControl.value.trim() || null;
@@ -6551,8 +6824,27 @@ els.executionRunDetail?.addEventListener("click", async (event) => {
 function updateChaosGeneratorFields() {
   if (!els.chaosAndroidDevice) return;
   const needsAndroid = ["android", "dual_client"].includes(els.chaosTopology.value);
+  els.chaosAndroidDeviceField.hidden = !needsAndroid;
   els.chaosAndroidDevice.disabled = !needsAndroid;
+  els.chaosAndroidDevice.required = needsAndroid;
+  if (needsAndroid && !els.chaosAndroidDevice.value.trim() && selectedDeviceId) {
+    els.chaosAndroidDevice.value = selectedDeviceId;
+  }
+  const clients = {
+    windows: "Windows Client",
+    android: "Android Client",
+    dual_client: "Windows + Android Client",
+  };
+  els.chaosTopologyHint.innerHTML = `<div class="chaos-topology-route"><strong>${clients[els.chaosTopology.value]}</strong><span aria-hidden="true">↔</span><strong>Dedicated Server</strong></div><small>${needsAndroid ? "选择已连接的 Android 设备；Windows 端使用平台配置的构建。" : "使用平台配置的 Windows 客户端与专服构建，自动分配本机运行资源。"}</small>`;
   renderChaosFaultChain();
+}
+
+function readChaosGeneratorTarget() {
+  const topology = els.chaosTopology.value;
+  if (!["android", "dual_client"].includes(topology)) return { topology };
+  const deviceId = els.chaosAndroidDevice.value.trim();
+  if (!deviceId) throw new Error("请选择在线 Android 设备或填写设备 ID");
+  return { topology, android_device_id: deviceId };
 }
 
 els.chaosTopology?.addEventListener("change", updateChaosGeneratorFields);
@@ -6609,6 +6901,27 @@ els.chaosFaultChain?.addEventListener("click", (event) => {
 });
 
 els.chaosFaultChain?.addEventListener("change", (event) => {
+  const workloadField = event.target.dataset.workloadField;
+  if (workloadField) {
+    const workloadNode = event.target.closest("[data-fault-index]");
+    const index = Number(workloadNode.dataset.faultIndex);
+    chaosFaultChain[index].workload ||= defaultFaultWorkload(chaosFaultChain[index].type);
+    chaosFaultChain[index].workload[workloadField] = event.target.type === "checkbox"
+      ? event.target.checked : workloadField === "execution_thread" ? event.target.value
+      : event.target.value === "" ? undefined : Number(event.target.value);
+    workloadNode.querySelectorAll("[data-workload-field]").forEach((input) => {
+      if (input !== event.target && input.dataset.workloadField === workloadField) input.value = event.target.value;
+    });
+    if (["ramp_up_seconds", "hold_seconds", "ramp_down_seconds"].includes(workloadField)) {
+      const workload = chaosFaultChain[index].workload;
+      const total = workload.ramp_up_seconds + workload.hold_seconds + workload.ramp_down_seconds;
+      if (Number.isFinite(total) && total >= 0.25 && total <= 30 && els.chaosWindowDuration) {
+        els.chaosWindowDuration.value = String(total);
+        renderChaosFaultChainSummary();
+      }
+    }
+    return;
+  }
   const field = event.target.dataset.faultField;
   const node = event.target.closest("[data-fault-index]");
   if (!field || !node) return;
@@ -6711,16 +7024,17 @@ els.chaosGeneratorForm?.addEventListener("submit", async (event) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         scenario,
-        topology: els.chaosTopology.value,
+        ...readChaosGeneratorTarget(),
         business_profile: els.chaosBusinessProfile.value,
-        android_device_id: els.chaosAndroidDevice.value.trim() || "android-001",
         seed: Number(els.chaosSeed.value),
         map_name: els.chaosMap.value.trim(),
         recording_id: els.chaosRecording.value || null,
         fault_experiment: {
           anchor_action_index: els.chaosRecording.value ? chaosAnchorActionIndex : 0,
           boundary: "before",
-          faults: chaosFaultChain,
+          faults: chaosFaultChain.map((fault) => fault.workload ? {
+            ...fault, workload: { ...fault.workload, seed: Number(els.chaosSeed.value) },
+          } : fault),
         },
       }),
     });
@@ -6987,8 +7301,9 @@ window.setInterval(async () => {
 }, 2000);
 
 const initialLocation = parseViewHash();
+initializeAgentConnection();
 if (initialLocation.viewName === "execution") activeExecutionRunId = initialLocation.params.get("run") || "";
-if (viewMeta[initialLocation.viewName]) switchView(initialLocation.viewName);
+if (viewMeta[initialLocation.viewName] || ["agent", "test-design"].includes(initialLocation.viewName)) switchView(initialLocation.viewName);
 
 refresh().catch(async (error) => {
   try {

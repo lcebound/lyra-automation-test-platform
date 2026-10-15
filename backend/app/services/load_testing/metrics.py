@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+import math
 from typing import Any
 
 
-DEFAULT_LATENCY_BOUNDS_MS = (10, 25, 50, 100, 200, 500, 1000, 2500, 5000, 10000)
+DEFAULT_LATENCY_BOUNDS_MS = (
+    10, 25, 50, 100, 200, 500, 1000, 2500, 5000, 10000,
+    15000, 20000, 25000, 30000, 45000, 60000, 90000,
+)
 
 
 class LatencyHistogram:
@@ -73,6 +77,11 @@ def aggregate_metric_windows(windows: list[dict[str, Any]]) -> dict[str, Any]:
     target_user_seconds = 0.0
     node_metric_samples: list[dict[str, Any]] = []
     server_metric_samples: list[dict[str, Any]] = []
+    server_evidence_windows = 0
+    complete_server_evidence_windows = 0
+    measured_action_attempts = 0
+    measured_action_successes = 0
+    action_outcome_windows = 0
     for window in windows:
         success += int(window.get("success_count") or 0)
         failure += int(window.get("failure_count") or 0)
@@ -87,9 +96,25 @@ def aggregate_metric_windows(windows: list[dict[str, Any]]) -> dict[str, Any]:
         active_user_seconds += int(window.get("active_users") or 0) * window_seconds
         target_user_seconds += int(window.get("target_users") or 0) * window_seconds
         histogram.merge(window.get("latency_histogram") or {})
-        node_metric_samples.append(window.get("node_metrics") or {})
-        server_metric_samples.append(window.get("server_metrics") or {})
-    total = success + failure
+        node_metrics = window.get("node_metrics") or {}
+        server_metrics = window.get("server_metrics") or {}
+        node_metric_samples.append(node_metrics)
+        server_metric_samples.append(server_metrics)
+        if _has_server_evidence(server_metrics):
+            server_evidence_windows += 1
+            if _complete_server_evidence(server_metrics):
+                complete_server_evidence_windows += 1
+        attempts = node_metrics.get("action_attempt_count")
+        confirmed = node_metrics.get("action_success_count")
+        if (
+            node_metrics.get("action_outcomes_source") == "server"
+            and isinstance(attempts, int) and not isinstance(attempts, bool)
+            and isinstance(confirmed, int) and not isinstance(confirmed, bool)
+            and 0 <= confirmed <= attempts
+        ):
+            action_outcome_windows += 1
+            measured_action_attempts += attempts
+            measured_action_successes += confirmed
     distributed = len(stream_durations) > 1
     if distributed:
         active = sum(max(values, default=0) for values in stream_active.values())
@@ -99,7 +124,11 @@ def aggregate_metric_windows(windows: list[dict[str, Any]]) -> dict[str, Any]:
         active = max(active_samples, default=0)
         target = max(target_samples, default=0)
         sampled_duration = duration
-    action_success_rate = (success / total) if total else None
+    action_outcomes_complete = action_outcome_windows == len(windows) and bool(windows)
+    action_success_rate = (
+        measured_action_successes / measured_action_attempts
+        if action_outcomes_complete and measured_action_attempts > 0 else None
+    )
     behavior_availability_rate = (
         min(1.0, active_user_seconds / target_user_seconds)
         if target_user_seconds > 0
@@ -122,14 +151,20 @@ def aggregate_metric_windows(windows: list[dict[str, Any]]) -> dict[str, Any]:
         "behavior_availability_rate": behavior_availability_rate,
         "successful_action_count": success,
         "failed_action_count": failure,
-        "action_evidence_count": total,
+        "action_evidence_count": success,
         "action_success_rate": action_success_rate,
+        "action_outcomes_complete": action_outcomes_complete,
+        "action_attempt_count": measured_action_attempts if action_outcomes_complete else None,
+        "action_confirmed_count": measured_action_successes if action_outcomes_complete else None,
+        "bot_failure_count": failure,
         "observed_action_rate_per_second": observed_action_rate,
         "action_rate_per_active_user_second": action_rate_per_active_user_second,
         "success_count": success,
         "failure_count": failure,
         "success_rate": action_success_rate,
-        "error_rate": (failure / total) if total else 0.0,
+        "error_rate": (
+            1.0 - action_success_rate if action_success_rate is not None else None
+        ),
         "throughput_per_second": observed_action_rate,
         "p50_startup_latency_ms": startup_p50,
         "p95_startup_latency_ms": startup_p95,
@@ -143,7 +178,41 @@ def aggregate_metric_windows(windows: list[dict[str, Any]]) -> dict[str, Any]:
         "load_node_count": len(stream_durations),
         "node_metrics": _numeric_metric_summary(node_metric_samples),
         "server_metrics": _server_metric_summary(server_metric_samples),
+        "server_evidence_window_count": server_evidence_windows,
+        "server_evidence_complete_window_count": complete_server_evidence_windows,
+        "server_evidence_coverage_rate": (
+            complete_server_evidence_windows / len(windows) if windows else 0.0
+        ),
     }
+
+
+def _has_server_evidence(metrics: dict[str, Any]) -> bool:
+    return any(
+        key in metrics and isinstance(metrics[key], (int, float))
+        and not isinstance(metrics[key], bool) and math.isfinite(metrics[key])
+        for key in (
+            "cpu_percent", "game_thread_ms", "tick_ms", "db_pool_utilization_percent",
+            "packet_loss_percent", "memory_mb", "connections",
+        )
+    )
+
+
+def _complete_server_evidence(metrics: dict[str, Any]) -> bool:
+    if not _has_server_evidence(metrics):
+        return False
+    expected = metrics.get("rooms_expected")
+    if expected is None:
+        return True
+    sampled = metrics.get("rooms_sampled")
+    if not isinstance(sampled, (int, float)) or sampled < expected:
+        return False
+    per_room = metrics.get("per_room")
+    return isinstance(per_room, list) and len(per_room) >= expected and all(
+        isinstance(room, dict)
+        and isinstance(room.get("metrics"), dict)
+        and _has_server_evidence(room["metrics"])
+        for room in per_room
+    )
 
 
 def _numeric_metric_summary(samples: list[dict[str, Any]]) -> dict[str, Any]:

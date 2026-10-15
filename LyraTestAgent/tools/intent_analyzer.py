@@ -22,6 +22,7 @@ class IntentAnalysis:
     counts: tuple[tuple[str, int], ...] = ()
     ordered_keys: tuple[str, ...] = ()
     concurrent_groups: tuple[tuple[str, ...], ...] = ()
+    condition_keys: tuple[str, ...] = ()
 
     @property
     def keys(self) -> set[str]:
@@ -91,6 +92,7 @@ class IntentAnalysis:
                 [node_by_key[key] for key in group if key in node_by_key] for group in self.concurrent_groups
             ],
             "forbidden_capabilities": list(self.forbidden_keys),
+            "conditional_capabilities": list(self.condition_keys),
             "external_preconditions": {
                 key: value for key, value in external_preconditions.items() if value
             },
@@ -104,18 +106,21 @@ def analyze_intent(
     text = _normalize(user_description)
     matched: list[tuple[int, BehaviorCapability]] = []
     forbidden: list[str] = []
+    conditional: list[str] = []
     counts: list[tuple[str, int]] = []
     for capability in registry.all():
-        positions = [position for term in capability.match_terms for position in _term_positions(text, term.lower())]
-        if not positions:
+        occurrences = [(position, term) for term in capability.match_terms for position in _term_positions(text, term.lower())]
+        if not occurrences:
             continue
-        positive_positions = [position for position in positions if not _is_negated_at(text, position)]
+        positive_positions = [position for position, _ in occurrences if not _is_negated_at(text, position)]
+        if any(_is_condition_at(text, position, term) for position, term in occurrences):
+            conditional.append(capability.key)
         if positive_positions:
             matched.append((min(positive_positions), capability))
             count = _extract_count_near(text, capability.match_terms)
             if count is not None:
                 counts.append((capability.key, count))
-        else:
+        elif capability.key not in conditional:
             forbidden.append(capability.key)
 
     matched.sort(key=lambda item: item[0])
@@ -134,6 +139,7 @@ def analyze_intent(
     return IntentAnalysis(
         tuple(atoms), explicit_damage, explicit_animation, explicit_network,
         tuple(dict.fromkeys(forbidden)), tuple(counts), ordered_keys, concurrent_groups,
+        tuple(dict.fromkeys(conditional)),
     )
 
 
@@ -145,7 +151,7 @@ def _is_negated_at(text: str, position: int) -> bool:
     prefix = text[max(0, position - 16) : position]
     return bool(
         re.search(
-            r"(?:不|不要|无需|不需要|不验证|不检查|禁止)"
+            r"(?:不能|无法|不可|未能|不允许|不要|无需|不需要|不验证|不检查|禁止|不)"
             r"(?:再|重新|自动|去|进行|造成|产生|验证|检查|包含|触发|涉及|发生|计算)*$",
             prefix,
         )
@@ -155,6 +161,13 @@ def _is_negated_at(text: str, position: int) -> bool:
             prefix,
         )
     )
+
+
+def _is_condition_at(text: str, position: int, term: str) -> bool:
+    if not _is_negated_at(text, position):
+        return False
+    suffix = text[position + len(term):]
+    return bool(re.match(r"\s*(?:时|的时候|的情况下|时会|when\b)", suffix))
 
 
 def _extract_count_near(text: str, terms: tuple[str, ...]) -> int | None:

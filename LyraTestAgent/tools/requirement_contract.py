@@ -4,7 +4,9 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from LyraTestAgent.tools.implementation_spec import count_for_text, execution_sequence_for_requirements
+from LyraTestAgent.tools.implementation_spec import (
+    count_for_text, design_contracts_for_testspec, execution_sequence_for_testspec,
+)
 from LyraTestAgent.tools.testspec import TestSpec
 
 
@@ -25,6 +27,10 @@ class RequirementContract:
     operator: str = ""
     expected: Any = None
     checkpoint_after: str = ""
+    source_id: str = ""
+    source_kind: str = ""
+    requirement_refs: list[str] = field(default_factory=list)
+    implementation_refs: list[str] = field(default_factory=list)
     constraints: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -37,6 +43,10 @@ class RequirementContract:
             "operator": self.operator,
             "expected": self.expected,
             "checkpoint_after": self.checkpoint_after,
+            "source_id": self.source_id,
+            "source_kind": self.source_kind,
+            "requirement_refs": self.requirement_refs,
+            "implementation_refs": self.implementation_refs,
             "constraints": self.constraints,
         }
 
@@ -51,6 +61,10 @@ class RequirementContract:
             operator=str(value.get("operator") or ""),
             expected=value.get("expected"),
             checkpoint_after=str(value.get("checkpoint_after") or ""),
+            source_id=str(value.get("source_id") or ""),
+            source_kind=str(value.get("source_kind") or ""),
+            requirement_refs=[str(item) for item in value.get("requirement_refs", []) or []],
+            implementation_refs=[str(item) for item in value.get("implementation_refs", []) or []],
             constraints=dict(value.get("constraints") or {}),
         )
 
@@ -63,11 +77,12 @@ def compile_requirement_contracts(testspec: TestSpec) -> list[RequirementContrac
     ]
     sequence = {
         str(item["requirement_id"]): item
-        for item in execution_sequence_for_requirements(requirements)
+        for item in execution_sequence_for_testspec(testspec)
     }
+    design_contracts = design_contracts_for_testspec(testspec)
     subject = testspec.source_dependencies[0] if testspec.source_dependencies else "test_subject"
     return [
-        _compile_contract(requirement_id, phase, text, subject, sequence.get(requirement_id, {}))
+        _compile_contract(requirement_id, phase, text, subject, sequence.get(requirement_id, {}), design_contracts.get(requirement_id))
         for requirement_id, phase, text in requirements
     ]
 
@@ -78,24 +93,34 @@ def _compile_contract(
     text: str,
     subject: str,
     sequence_item: dict[str, Any],
+    design_contract: dict[str, Any] | None = None,
 ) -> RequirementContract:
     operator, expected = _oracle(text) if phase == "assert" else ("", None)
-    count = count_for_text(text)
+    if design_contract is not None and phase == "assert":
+        operator = str(design_contract.get("operator") or "satisfies")
+        expected = design_contract.get("expected")
+    count = count_for_text(text) if design_contract is None else design_contract.get("repeat") if phase == "act" else None
     constraints: dict[str, Any] = {}
     if count is not None:
-        constraints["count"] = count
-    timeout = _number_before(text, ("秒", "seconds", "second"))
+        constraints["count"] = int(count)
+    if design_contract is not None and phase == "act" and design_contract.get("source_action_order") is not None:
+        constraints["source_action_order"] = int(design_contract["source_action_order"])
+    timeout = _number_before(text, ("秒", "seconds", "second")) if design_contract is None else design_contract.get("timeout_seconds")
     if timeout is not None:
-        constraints["timeout_seconds"] = timeout
+        constraints["timeout_seconds"] = float(timeout)
     return RequirementContract(
         requirement_id=requirement_id,
         phase=phase,
         intent={"arrange": "setup", "act": "invoke", "assert": "observe"}[phase],
-        subject=subject,
+        subject=str(design_contract.get("subject") or subject) if design_contract else subject,
         goal=text,
         operator=operator,
         expected=expected,
         checkpoint_after=str(sequence_item.get("checkpoint_after") or ""),
+        source_id=str(design_contract.get("source_id") or "") if design_contract else "",
+        source_kind=str(design_contract.get("source_kind") or "") if design_contract else "",
+        requirement_refs=[str(item) for item in design_contract.get("evidence_refs", []) or []] if design_contract else [],
+        implementation_refs=[str(item) for item in design_contract.get("implementation_refs", []) or []] if design_contract else [],
         constraints=constraints,
     )
 

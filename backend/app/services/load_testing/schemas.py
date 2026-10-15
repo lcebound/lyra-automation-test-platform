@@ -95,8 +95,8 @@ class LoadPhase(BaseModel):
 class LoadSlo(BaseModel):
     connect_success_rate: float = Field(default=0.99, ge=0, le=1)
     action_success_rate: float = Field(default=0.995, ge=0, le=1)
-    p95_latency_ms: float | None = Field(default=500, gt=0)
-    p99_latency_ms: float | None = Field(default=1000, gt=0)
+    p95_latency_ms: float | None = Field(default=30000, gt=0)
+    p99_latency_ms: float | None = Field(default=30000, gt=0)
     minimum_target_achievement_rate: float = Field(default=0.95, gt=0, le=1)
     minimum_action_rate_per_active_user_second: float = Field(default=0.05, ge=0, le=1000)
 
@@ -106,6 +106,7 @@ class LoadSafety(BaseModel):
     abort_error_rate: float = Field(default=0.10, gt=0, le=1)
     abort_consecutive_windows: int = Field(default=3, ge=1, le=100)
     reserve_factor: float = Field(default=0.70, gt=0, le=1)
+    minimum_capacity_hold_seconds: float = Field(default=30.0, ge=1, le=86400)
     sample_interval_seconds: float = Field(default=1.0, ge=0.1, le=60)
     bot_start_interval_seconds: float = Field(default=0.1, ge=0, le=60)
 
@@ -275,6 +276,7 @@ class LoadRunCreate(BaseModel):
     priority: int = Field(default=50, ge=0, le=100)
     execute: bool = True
     dispatch_mode: Literal["local", "remote_auto"] = "local"
+    purpose: Literal["capacity", "connectivity", "behavior_validation"] = "capacity"
 
 
 class LoadNodeRegister(BaseModel):
