@@ -91,7 +91,8 @@ class UeTestRunnerTests(unittest.TestCase):
             run = run_automation_test(
                 config, "Lyra.Generated.Local", execute=False, patch_text=LOCAL_GENERATED_PATCH,
             )
-            expected_dir = run_root / "LyraTestAgent" / "generated" / "logs"
+            # Windows TEMP may use an 8.3 alias while the runner resolves it.
+            expected_dir = (run_root / "LyraTestAgent" / "generated" / "logs").resolve()
             self.assertEqual(Path(discovery["log_path"]).parent, expected_dir)
             self.assertEqual(Path(run["log_path"]).parent, expected_dir)
 
