@@ -43,7 +43,6 @@ from app.services.test_design.schemas import (
     TestDesignJobCreate,
     UnitPlan,
     TestKnowledgeContext,
-    ValidationReport,
 )
 from app.services.test_design.semantic_compiler import RequirementSemanticCompiler
 from app.services.test_design.store import TestDesignStore

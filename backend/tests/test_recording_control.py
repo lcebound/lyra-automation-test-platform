@@ -1,7 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import io
-import json
 import os
 from pathlib import Path
 import tempfile
