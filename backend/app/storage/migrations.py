@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-from sqlalchemy import Connection, Engine, inspect, select, text
+from sqlalchemy import Connection, Engine, case, func, inspect, select, text
 
 from app.storage.schema import (
     agent_orchestrator_checkpoints,
@@ -22,7 +22,13 @@ from app.storage.schema import (
     execution_job_resources,
     execution_resource_claims,
     execution_resource_leases,
+    execution_resource_epochs,
+    execution_dispatch_outbox,
+    execution_device_sessions,
+    device_ownership_transfers,
     devices,
+    device_monitor_nodes,
+    device_health_samples,
     integration_artifacts,
     integration_artifact_holds,
     integration_commands,
@@ -36,6 +42,9 @@ from app.storage.schema import (
     agent_investigation_links,
     worker_nodes,
     performance_ingest_batches,
+    performance_worker_batches,
+    performance_worker_streams,
+    performance_worker_archives,
     performance_fault_plans,
     performance_fault_runs,
     schema_migrations,
@@ -403,6 +412,109 @@ def _create_game_test_event_domain(connection: Connection) -> None:
             index.create(connection, checkfirst=True)
 
 
+def _create_central_execution_dispatch(connection: Connection) -> None:
+    columns = {str(item["name"]) for item in inspect(connection).get_columns("execution_jobs")}
+    for name, definition in {
+        "assignment_version": "INTEGER NOT NULL DEFAULT 0",
+        "dispatch_mode": "VARCHAR(32) NOT NULL DEFAULT 'poll'",
+        "dispatch_deadline": "VARCHAR(64) NULL",
+        "execution_receipt": "TEXT NOT NULL DEFAULT ('{}')",
+    }.items():
+        if name not in columns:
+            connection.execute(text(f"ALTER TABLE execution_jobs ADD COLUMN {name} {definition}"))
+    for table in (execution_resource_epochs, execution_dispatch_outbox, execution_device_sessions, device_ownership_transfers):
+        table.create(connection, checkfirst=True)
+        for index in table.indexes:
+            index.create(connection, checkfirst=True)
+
+
+def _create_worker_performance(connection: Connection) -> None:
+    performance_worker_batches.create(connection, checkfirst=True)
+    # Native UE batches may exceed MySQL TEXT's 64 KiB at the supported 600 frames.
+    if connection.dialect.name == "mysql":
+        connection.exec_driver_sql("ALTER TABLE performance_ingest_batches MODIFY payload LONGTEXT NOT NULL")
+
+
+def _add_worker_performance_metadata(connection: Connection) -> None:
+    columns = {column["name"] for column in inspect(connection).get_columns("performance_worker_batches")}
+    for name, definition in (("is_final", "INTEGER NOT NULL DEFAULT 0"),
+                             ("sample_count", "INTEGER NOT NULL DEFAULT 0"),
+                             ("expected_batches", "INTEGER NULL")):
+        if name not in columns:
+            connection.exec_driver_sql(f"ALTER TABLE performance_worker_batches ADD COLUMN {name} {definition}")
+    # Upgrade existing data once, in bounded keyset pages. Request-time status
+    # queries thereafter use only indexed scalar metadata, never sample JSON.
+    last_stream, last_sequence = "", 0
+    while True:
+        rows = connection.execute(text("""SELECT stream_id, sequence, payload FROM performance_worker_batches
+            WHERE stream_id > :stream OR (stream_id = :stream AND sequence > :sequence)
+            ORDER BY stream_id, sequence LIMIT 500"""), {"stream": last_stream, "sequence": last_sequence}).mappings().all()
+        if not rows:
+            break
+        updates = []
+        for row in rows:
+            payload = json.loads(row["payload"])
+            updates.append(dict(stream=row["stream_id"], sequence=row["sequence"],
+                                final=int(payload["is_final"]), samples=len(payload["samples"]),
+                                expected=payload.get("expected_batches")))
+        connection.execute(text("""UPDATE performance_worker_batches SET is_final=:final,
+            sample_count=:samples, expected_batches=:expected WHERE stream_id=:stream AND sequence=:sequence"""), updates)
+        last_stream, last_sequence = rows[-1]["stream_id"], rows[-1]["sequence"]
+    for index in performance_worker_batches.indexes:
+        index.create(connection, checkfirst=True)
+
+
+def _create_device_health(connection: Connection) -> None:
+    for table in (device_monitor_nodes, device_health_samples):
+        table.create(connection, checkfirst=True)
+
+
+def _require_device_health(connection: Connection) -> None:
+    columns = {column["name"] for column in inspect(connection).get_columns("worker_nodes")}
+    if "device_monitor_required" not in columns:
+        connection.exec_driver_sql("ALTER TABLE worker_nodes ADD COLUMN device_monitor_required INTEGER NOT NULL DEFAULT 0")
+
+
+def _create_worker_delivery_progress(connection: Connection) -> None:
+    """One-time metadata backfill. Deploy with all telemetry writers stopped."""
+    performance_worker_streams.create(connection, checkfirst=True)
+    source = performance_worker_batches.c
+    inconsistent = connection.execute(select(source.stream_id).group_by(source.stream_id).having(
+        func.count(func.distinct(source.session_id)) > 1).limit(1)).first()
+    if inconsistent:
+        raise RuntimeError("A performance stream belongs to multiple sessions; resolve its metadata before migrating")
+    sequence = case((source.is_final == 0, source.sequence), else_=None)
+    columns = ["stream_id", "session_id", "persisted_batches", "persisted_samples", "expected_batches",
+               "has_final", "first_sequence", "last_sequence"]
+    aggregate = select(source.stream_id, source.session_id, func.count(sequence),
+        func.sum(source.sample_count), func.max(source.expected_batches), func.max(source.is_final),
+        func.min(sequence), func.max(sequence)).where(source.stream_id.is_not(None)).group_by(
+            source.stream_id, source.session_id)
+    if connection.dialect.name == "mysql":
+        from sqlalchemy.dialects.mysql import insert
+        statement = insert(performance_worker_streams).from_select(columns, aggregate)
+        statement = statement.on_duplicate_key_update(**{
+            key: statement.inserted[key] for key in columns if key != "stream_id"})
+    else:
+        from sqlalchemy.dialects.sqlite import insert
+        statement = insert(performance_worker_streams).from_select(columns, aggregate)
+        statement = statement.on_conflict_do_update(index_elements=["stream_id"], set_={
+            key: statement.excluded[key] for key in columns if key != "stream_id"})
+    connection.execute(statement)
+    for table in (performance_worker_streams, performance_worker_batches):
+        for index in table.indexes:
+            index.create(connection, checkfirst=True)
+
+
+def _create_worker_retention(connection: Connection) -> None:
+    columns = {item["name"] for item in inspect(connection).get_columns("performance_worker_streams")}
+    if "archived" not in columns:
+        connection.exec_driver_sql("ALTER TABLE performance_worker_streams ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+    performance_worker_archives.create(connection, checkfirst=True)
+    for index in performance_worker_archives.indexes:
+        index.create(connection, checkfirst=True)
+
+
 MIGRATIONS: tuple[tuple[str, Migration], ...] = (
     ("20260722_001_persistent_execution_queue", _create_persistent_execution_queue),
     ("20260803_001_performance_ingest", _create_performance_ingest),
@@ -425,6 +537,13 @@ MIGRATIONS: tuple[tuple[str, Migration], ...] = (
     ("20260909_002_chaos_regression_and_recovery", _create_chaos_regression_and_recovery),
     ("20260916_001_game_test_integration_domain", _create_game_test_integration_domain),
     ("20260916_002_game_test_event_domain", _create_game_test_event_domain),
+    ("20261028_001_central_execution_dispatch", _create_central_execution_dispatch),
+    ("20261028_002_worker_performance_delivery", _create_worker_performance),
+    ("20261028_003_worker_performance_metadata", _add_worker_performance_metadata),
+    ("20261103_001_device_health_monitor", _create_device_health),
+    ("20261103_002_device_health_http", _require_device_health),
+    ("20261108_001_worker_delivery_progress", _create_worker_delivery_progress),
+    ("20261108_002_worker_retention", _create_worker_retention),
 )
 
 

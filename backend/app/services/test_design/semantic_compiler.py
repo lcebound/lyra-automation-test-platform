@@ -6,9 +6,9 @@ from app.services.test_design.schemas import DerivedOracle, OrderedAction, Seman
 
 
 class RequirementSemanticCompiler:
-    """Compile testable contracts that are explicit in requirement wording.
+    """Legacy/offline diagnostic parser; the design pipeline does not call it.
 
-    This layer deliberately handles only narrow, explicit transformations. For example,
+    This layer handles only narrow transformations and must not govern model output. For example,
     "ammo decreases" becomes an after-value < before-value oracle; it does not
     invent the exact decrement.
     """

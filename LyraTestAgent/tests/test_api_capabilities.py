@@ -1,11 +1,46 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 from LyraTestAgent.tools.api_capabilities import load_api_catalog, requirement_api_hints, select_allowed_api_sources
 
 
 class ApiCapabilityTests(unittest.TestCase):
+    def test_selected_symbol_keeps_contracts_and_cross_owner_access_dependencies(self):
+        from LyraTestAgent.tools.llm_cqtest_generator import _scope_sources_to_active_exploration
+
+        catalog = [
+            {"symbol": "USensor", "header": "Sensor.h", "functions": ["Read"],
+             "usage_notes": ["Lookup this component on its documented owner."],
+             "capabilities": {"inventory": {"assert": ["Read"]}},
+             "access_dependencies": [{"owner": "UHost", "methods": ["GetSensor"]}]},
+            {"symbol": "UHost", "header": "Host.h", "functions": ["GetSensor", "Reset"],
+             "capabilities": {"inventory": {"act": ["Reset"]}}},
+            {"symbol": "UUnused", "header": "Unused.h", "functions": ["Other"],
+             "capabilities": {"inventory": {"act": ["Other"]}}},
+        ]
+        with patch('LyraTestAgent.tools.api_capabilities.load_api_catalog', return_value=catalog):
+            selected, _ = select_allowed_api_sources(
+                [{"symbol": "USensor", "header": "Sensor.h", "functions": ["Read"]}], [("ACT-1", "act", "开火")])
+        by_owner = {item['symbol']: item for item in selected}
+        self.assertEqual(by_owner['USensor']['usage_notes'], catalog[0]['usage_notes'])
+        self.assertEqual(by_owner['UHost']['functions'], ['GetSensor'])
+        self.assertNotIn('UUnused', by_owner)
+        scoped = _scope_sources_to_active_exploration(selected, {
+            'exploration': {'active_candidate_ids': ['H']},
+            'capability_candidates': [{'candidate_id': 'H', 'symbol': 'USensor', 'function': 'Read'}]}, [])
+        self.assertEqual(next(item for item in scoped if item['symbol'] == 'UHost')['functions'], ['GetSensor'])
+
+    def test_action_hints_distinguish_commands_from_receiver_access(self) -> None:
+        hints = requirement_api_hints([("ACT-1", "act", "开火")], [{
+            "symbol": "UWeapon", "header": "Weapon.h",
+            "capabilities": {"weapon_fire": {"act": ["Fire"], "access": ["GetInput"]}},
+        }])
+        candidate = hints[0]["candidates"][0]
+        self.assertEqual(candidate["functions"], ["Fire", "GetInput"])
+        self.assertEqual(candidate["primary_functions"], ["Fire"])
+
     def test_generator_excludes_non_public_indexed_functions(self) -> None:
         sources, _ = select_allowed_api_sources(
             [

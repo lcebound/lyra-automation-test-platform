@@ -297,6 +297,68 @@ class AgentHarnessTests(unittest.TestCase):
         self.assertEqual(record.status, STATE_PATCH_REVIEW_REQUIRED)
         self.assertFalse(record.human_review["patch_approved"])
 
+    def test_failed_repair_does_not_stop_in_successful_patch_review(self):
+        record = AgentTaskRecord(id="failed-repair", message="sensor", task_type="test_case_generation",
+            target_platforms=["windows"], context={}, status=STATE_PATCH_REVIEW_REQUIRED,
+            testspec={"test_name": "Sensor.Check", "act": ["measure"], "assert": ["reading increases"]},
+            patch="old patch", patch_guard={"status": "pass", "errors": []})
+        self.agent._records[record.id] = record
+        workspace = SimpleNamespace(config_path=self.workspace / "lyra_paths.json", applied_files=["Test.cpp"],
+                                    to_dict=lambda: {"path": str(self.workspace)})
+        self.agent._run_build = lambda *a, **k: {"executed": True, "passed": False, "status": "failed"}
+        self.agent._write_report = lambda current: str(self.workspace / "report.md")
+        self.agent._repair_failed_execution = lambda *a, **k: {
+            "repair_count": 1, "patch_text": "repaired patch", "repaired_patch": "repair1.patch",
+            "final_execution": {"build": {"executed": True, "passed": False, "status": "failed"}}}
+        with patch("LyraTestAgent.tools.execution_workspace.prepare_execution_workspace", return_value=workspace), \
+             patch("LyraTestAgent.tools.execution_workspace.mark_execution_workspace"), \
+             patch("LyraTestAgent.tools.patch_guard.patch_guard", return_value={"status": "pass", "errors": []}):
+            response = self.agent.approve_patch(record.id, execute_build=True, execute_test=True)
+        self.assertNotEqual(response.task.status, STATE_PATCH_REVIEW_REQUIRED)
+        self.assertNotEqual(response.task.status, "COMPLETED")
+        self.assertFalse(record.human_review["patch_approved"])
+        self.assertEqual(record.artifacts["patch"], "repair1.patch")
+
+    def test_approval_reuses_successful_evidence_only_for_identical_patch(self):
+        import hashlib
+
+        record = AgentTaskRecord(id="repair-receipt", message="sensor", task_type="test_case_generation",
+            target_platforms=["windows"], context={}, status=STATE_PATCH_REVIEW_REQUIRED,
+            testspec={"test_name": "Sensor.Check"}, patch="repaired patch", patch_guard={"status": "pass", "errors": []},
+            execution={"patch_sha256": hashlib.sha256(b"repaired patch").hexdigest(),
+                       "build": {"executed": True, "passed": True},
+                       "discovery": {"executed": True, "status": "found"},
+                       "test": {"executed": True, "passed": True, "status": "passed"}})
+        self.agent._records[record.id] = record
+        self.agent._write_report = lambda current: str(self.workspace / "report.md")
+        with patch("LyraTestAgent.tools.execution_workspace.prepare_execution_workspace") as prepare:
+            response = self.agent.approve_patch(record.id)
+        self.assertEqual(response.task.status, "COMPLETED")
+        prepare.assert_not_called()
+        record.status = STATE_PATCH_REVIEW_REQUIRED
+        record.patch = "another patch"
+        with patch("LyraTestAgent.tools.execution_workspace.prepare_execution_workspace",
+                   side_effect=RuntimeError("new workspace required")):
+            with self.assertRaisesRegex(RuntimeError, "new workspace required"):
+                self.agent.approve_patch(record.id)
+
+    def test_port_failure_does_not_send_unchanged_test_to_model_repair(self):
+        log = self.workspace / "port-conflict.log"
+        log.write_text("LogAutomationTest: Error: Condition failed\n" * 40
+                       + "LogAutomationController: Display: Test Started. Name={Check} Path={Sensor.Check}\n"
+                       + "LogHttpListener: Error: HttpListener unable to bind to 127.0.0.1:8090\n", encoding="utf8")
+        record = AgentTaskRecord(id="port-failure", message="sensor", task_type="test_case_generation",
+            target_platforms=["windows"], context={}, testspec={"test_name": "Sensor.Check"}, patch="unchanged",
+            execution={"build": {"passed": True}, "test": {"executed": True, "passed": False, "log_path": str(log)}})
+        with patch.object(self.agent, "_repair_execution_with_model") as model, \
+             patch("LyraTestAgent.tools.repair_from_log.repair_patch_from_log") as rule:
+            result = self.agent._repair_failed_execution(record, execute_test=True, max_rounds=3)
+        model.assert_not_called()
+        rule.assert_not_called()
+        self.assertEqual(result["patch_text"], "unchanged")
+        self.assertEqual(result["repair_count"], 0)
+        self.assertEqual(result["rounds"][0]["route"], "execution_environment")
+
     def test_transient_build_state_recovers_to_patch_review_after_restart(self):
         record = AgentTaskRecord(
             id="recover-build",

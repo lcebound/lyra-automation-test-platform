@@ -120,7 +120,7 @@ class IntegrationEventStore:
     ) -> str | None:
         """Normalize legacy RuntimeStore terminal writes in the same transaction."""
         if not self.enabled or namespace not in {
-            "basic_run", "automation_run", "buildgraph_run", "ci_pipeline", "execution_job"
+            "basic_run", "automation_run", "buildgraph_run", "ci_pipeline", "execution_job", "chaos_run"
         }:
             return None
         status = str(payload.get("status") or "unknown")
@@ -190,7 +190,7 @@ class IntegrationEventStore:
             "test_verdict": {"passed": "passed", "failed": "failed", "skipped": "inconclusive"}.get(
                 status, "not_evaluated"
             ),
-            "execution_source": payload.get("execution_source", "real"), "raw_status": status,
+            "execution_source": payload.get("execution_source", "real"), "raw_status": payload.get("native_status", status),
             "started_at": payload.get("started_at") or payload.get("created_at"),
             "finished_at": payload.get("finished_at") or now, "build": context.get("build"),
             "test_ref": context.get("test_ref"), "environment": context.get("environment") or {},
@@ -220,12 +220,31 @@ class IntegrationEventStore:
         )
         return str(run["external_run_id"])
 
+    def capture_chaos_result(self, conn: DatabaseConnection, payload: dict[str, Any]) -> str | None:
+        native_status = str(payload.get("status"))
+        if native_status not in {"passed", "assertions_failed", "failed", "precondition_failed", "cleanup_failed", "inconclusive", "interrupted", "canceled"} or not payload.get("finished_at"):
+            return None
+        result = payload.get("result") or {}
+        if isinstance(result, str):
+            result = json.loads(result)
+        run_id = str(payload["id"])
+        return self.capture_runtime_result(conn, namespace="chaos_run", task_id=run_id, payload={
+            **payload, "status": "passed" if native_status == "passed" else "canceled" if native_status == "canceled" else "failed",
+            "native_status": native_status, "target_platform": "windows_client", "name": run_id,
+            "summary": f"Chaos run {run_id}: {native_status}; inspect native assertions and injection receipts",
+            "output_tail": [str(payload.get("error") or ""), canonical_json(result)],
+        })
+
     def reconcile_terminal_results(self) -> int:
         """Repair legacy/restart windows that missed the in-transaction terminal hook."""
         if not self.enabled:
             return 0
         repaired = 0
         with self.database.connect() as conn:
+            for row in conn.execute("SELECT * FROM chaos_runs WHERE finished_at IS NOT NULL").fetchall():
+                before = conn.execute("SELECT COUNT(*) FROM integration_runs WHERE native_kind='chaos_run' AND native_id=?", (row["id"],)).fetchone()[0]
+                captured = self.capture_chaos_result(conn, dict(row))
+                repaired += int(before == 0 and captured is not None)
             for row in conn.execute(
                 "SELECT * FROM test_case_runs WHERE status IN ('passed', 'failed', 'canceled', 'skipped')"
             ).fetchall():

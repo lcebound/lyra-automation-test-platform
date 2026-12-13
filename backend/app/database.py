@@ -6,7 +6,7 @@ import logging
 import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -15,8 +15,8 @@ from sqlalchemy.engine import Connection, CursorResult, Engine, Row
 from sqlalchemy.exc import DisconnectionError, OperationalError
 from sqlalchemy.pool import NullPool
 
-from app.storage.migrations import apply_schema_migrations
-from app.services.telemetry import runtime_metrics
+from app.storage.migrations import MIGRATIONS, apply_schema_migrations
+from app.services.telemetry import measure_stage, runtime_metrics
 
 
 LOGGER = logging.getLogger(__name__)
@@ -229,6 +229,17 @@ class Database:
                     )
                     time.sleep(delay)
 
+    def require_current_schema(self) -> None:
+        """A supervised child verifies the parent's migrations without acquiring a DDL lock."""
+        with self._schema_guard:
+            self._schema_initialized = False
+            with self.engine.connect() as connection:
+                versions = set(connection.execute(text("SELECT version FROM schema_migrations")).scalars())
+            missing = [version for version, _ in MIGRATIONS if version not in versions]
+            if missing:
+                raise RuntimeError("Database schema is not current; start the API or scheduler to apply migrations: " + ", ".join(missing))
+            self._schema_initialized = True
+
     def columns(self, table: str) -> set[str]:
         return {column["name"] for column in inspect(self.engine).get_columns(table)}
 
@@ -237,7 +248,11 @@ class Database:
         started = time.perf_counter()
         outcome = "ok"
         try:
-            with self.engine.begin() as connection:
+            with ExitStack() as stack:
+                # Includes checkout/pre-ping and transaction begin; distinct
+                # from total transaction duration, never labelled by SQL text.
+                with measure_stage("db_connection_acquire"):
+                    connection = stack.enter_context(self.engine.begin())
                 yield DatabaseConnection(connection, self.dialect)
         except Exception:
             outcome = "error"

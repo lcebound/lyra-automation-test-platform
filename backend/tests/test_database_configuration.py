@@ -13,6 +13,27 @@ from app.database import Database, create_engine_from_url
 
 
 class DatabaseConfigurationTests(unittest.TestCase):
+    def test_timed_transaction_commits_and_rolls_back_without_leaking_connections(self):
+        with TemporaryDirectory() as temp_dir:
+            database = Database.for_sqlite(Path(temp_dir) / "transactions.db")
+            try:
+                with database.connect() as conn:
+                    conn.execute("CREATE TABLE transaction_probe (n INTEGER)")
+                self.assertTrue(conn._connection.closed)
+                with self.assertRaisesRegex(RuntimeError, "rollback"):
+                    with database.connect() as conn:
+                        conn.execute("INSERT INTO transaction_probe VALUES (1)")
+                        raise RuntimeError("rollback")
+                self.assertTrue(conn._connection.closed)
+                with database.connect() as conn:
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM transaction_probe").fetchone()[0], 0)
+                    conn.execute("INSERT INTO transaction_probe VALUES (2)")
+                with database.connect() as conn:
+                    self.assertEqual(conn.execute("SELECT n FROM transaction_probe").fetchone()[0], 2)
+                self.assertTrue(conn._connection.closed)
+            finally:
+                database.engine.dispose()
+
     def test_mysql_pool_size_is_configurable_and_bounded(self) -> None:
         with patch.dict("os.environ", {"LYRA_DB_POOL_SIZE": "17"}):
             engine = create_engine_from_url(

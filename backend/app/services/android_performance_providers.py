@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import subprocess
+from app.services.device_access import subprocess
 from dataclasses import dataclass, asdict
 
 from app.services.adb import AdbService

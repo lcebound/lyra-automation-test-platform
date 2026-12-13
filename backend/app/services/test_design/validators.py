@@ -5,14 +5,17 @@ from collections import Counter, defaultdict
 from typing import Iterable
 from app.services.test_design.capability_catalog import CAPABILITIES
 from app.services.test_design.observation_contracts import observation_errors
+from app.services.test_design.source_literals import audit_literal
 
 from app.services.test_design.schemas import (
     BlockRange,
     DerivedOracle,
     GameTestCase,
+    GameDomainContext,
     IntegrationLogicalUnit,
     LogicalUnit,
     OrderedAction,
+    RequirementReview,
     RequirementBlock,
     UnitPlan,
     ValidationReport,
@@ -23,6 +26,27 @@ WEAK_ASSERTIONS = re.compile(
     r"^(验证|检查|确认)?\s*(功能|系统|结果|行为|状态)?\s*(正常|正确|符合预期|无异常)\s*[。.!！]?$",
     re.IGNORECASE,
 )
+
+
+def validate_requirement_sources(
+    review: RequirementReview, content: str, domain: GameDomainContext | None = None,
+) -> ValidationReport:
+    """Check citations, without inferring what the requirement means."""
+    errors: list[str] = []
+    lines = content.splitlines()
+    for fact in review.facts:
+        span = fact.source_span
+        if span is None or span.start_line < 1 or span.end_line > len(lines):
+            errors.append(f"{fact.fact_id} 缺少有效的原文行范围。")
+    for question in review.questions:
+        if not question.related_lines or any(line < 1 or line > len(lines) for line in question.related_lines):
+            errors.append(f"{question.question_id} 缺少有效的原文问题来源。")
+        valid_rules = {item.evidence_id for item in (domain.rules if domain else [])}
+        if domain:
+            valid_rules.update(item.evidence_id for group in domain.conflicts for item in group)
+        if set(question.domain_rule_refs) - valid_rules:
+            errors.append(f"{question.question_id} 引用了不存在的领域规则。")
+    return ValidationReport(valid=not errors, errors=errors)
 
 def validate_block_ranges(ranges: list[BlockRange], line_count: int) -> ValidationReport:
     errors: list[str] = []
@@ -175,6 +199,7 @@ def validate_cases(
     allowed_forbidden: list[str] | None = None,
     ordered_actions: list[OrderedAction] | None = None,
     derived_oracles: list[DerivedOracle] | None = None,
+    game_domain: GameDomainContext | None = None,
 ) -> ValidationReport:
     errors: list[str] = []
     warnings: list[str] = []
@@ -192,6 +217,15 @@ def validate_cases(
 
     for case in cases:
         prefix = case.case_id
+        allowed_rules = {item.evidence_id: item for item in (game_domain.rules if game_domain else [])}
+        unknown_rules = set(case.domain_rule_refs) - set(allowed_rules)
+        if unknown_rules:
+            errors.append(f"{prefix} 的 domain_rule_refs 无适用来源：{'、'.join(sorted(unknown_rules))}")
+        expected_snapshots = [allowed_rules[ref].model_dump() for ref in dict.fromkeys(case.domain_rule_refs)
+                              if ref in allowed_rules]
+        if [item.model_dump() for item in case.domain_rule_evidence] != expected_snapshots:
+            errors.append(f"{prefix} 的领域规则快照与本次检索证据不一致。")
+        domain_texts = [allowed_rules[ref].text for ref in case.domain_rule_refs if ref in allowed_rules]
         errors.extend(observation_errors(case))
         if case.source_unit_id != unit.unit_id:
             errors.append(f"{prefix} 的 source_unit_id 与当前 Unit 不一致。")
@@ -202,6 +236,11 @@ def validate_cases(
             errors.append(f"{prefix} 引用了不存在的 BLOCK：{'、'.join(sorted(unknown))}")
         if outside:
             errors.append(f"{prefix} 引用了当前 Unit 上下文之外的 BLOCK：{'、'.join(sorted(outside))}")
+        for constraint in case.forbidden_behaviors:
+            if not constraint.strip() or not any(
+                constraint in block.text for block in blocks if block.block_id in refs
+            ):
+                errors.append(f"{prefix} 的测试实现禁止项没有所引用 BLOCK 的原文来源：{constraint}")
         for constraint in required_forbidden or []:
             if constraint not in case.forbidden_behaviors:
                 errors.append(f"{prefix} 丢失需求禁止项：{constraint}")
@@ -242,7 +281,7 @@ def validate_cases(
             if step.source_action_order is None:
                 continue
             order = step.source_action_order
-            if order not in required_orders:
+            if ordered_actions is not None and order not in required_orders:
                 errors.append(f"{prefix}/{step.step_id} 的 source_action_order={order} 不属于本用例需求动作。")
             if order in action_positions:
                 errors.append(f"{prefix} 的 source_action_order={order} 被多个步骤重复使用。")
@@ -256,11 +295,18 @@ def validate_cases(
                     f"{prefix}/{case.steps[position].step_id} 的 repeat 应为 {action.repeat}"
                     f"（有序动作 {action.order}：{action.text}）。"
                 )
-        present_orders = [action.order for action in required_actions if action.order in action_positions]
+        present_orders = (sorted(action_positions) if ordered_actions is None else
+                          [action.order for action in required_actions if action.order in action_positions])
         if any(action_positions[left] >= action_positions[right] for left, right in zip(present_orders, present_orders[1:])):
             errors.append(f"{prefix} 的有序动作步骤顺序与需求不一致。")
         expected_count = 0
         for step in case.steps:
+            if step.until is not None:
+                from app.services.test_design.observation_contracts import ORACLE_OPERATORS
+
+                if step.until.operator not in ORACLE_OPERATORS:
+                    errors.append(f"{prefix}/{step.step_id} 的 until.operator 不受支持。")
+                _validate_evidence_refs(errors, f"{prefix}/{step.step_id}/until", step.until.evidence_refs, allowed_refs)
             expected_count += len(step.expected)
             for expected in step.expected:
                 if WEAK_ASSERTIONS.match(expected.strip()):
@@ -269,6 +315,14 @@ def validate_cases(
                 errors.append(f"{prefix}/{step.step_id} 有预期结果但没有 evidence_refs。")
             _validate_evidence_refs(errors, f"{prefix}/{step.step_id}", step.evidence_refs, allowed_refs)
             _validate_implementation_refs(errors, f"{prefix}/{step.step_id}", step.implementation_refs, allowed_implementation)
+            if step.repeat_evidence or step.repeat > 1:
+                literal_errors, literal_warnings = audit_literal(
+                    step.repeat, step.repeat_evidence,
+                    [block.text for block in blocks if block.block_id in step.evidence_refs] + domain_texts,
+                    f"{prefix}/{step.step_id}/repeat",
+                )
+                errors.extend(literal_errors)
+                warnings.extend(literal_warnings)
         oracle_ids = [oracle.oracle_id for oracle in case.oracles]
         if len(oracle_ids) != len(set(oracle_ids)):
             errors.append(f"{prefix} 的 oracle_id 重复。")
@@ -281,6 +335,13 @@ def validate_cases(
                 errors.append(f"{prefix}/{oracle.oracle_id} 没有需求证据。")
             _validate_evidence_refs(errors, f"{prefix}/{oracle.oracle_id}", oracle.evidence_refs, allowed_refs)
             _validate_implementation_refs(errors, f"{prefix}/{oracle.oracle_id}", oracle.implementation_refs, allowed_implementation)
+            literal_errors, literal_warnings = audit_literal(
+                oracle.expected, oracle.literal_evidence,
+                [block.text for block in blocks if block.block_id in oracle.evidence_refs] + domain_texts,
+                f"{prefix}/{oracle.oracle_id}/expected",
+            )
+            errors.extend(literal_errors)
+            warnings.extend(literal_warnings)
         if expected_count == 0 and not case.oracles:
             errors.append(f"{prefix} 没有可判断的预期结果或 oracle。")
         if case.case_type == "network":

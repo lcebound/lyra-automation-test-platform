@@ -32,7 +32,8 @@ def replay_bridge_ws_url() -> str:
 
 def replay_bridge_control_plane_url() -> str:
     configured = (
-        os.getenv("LYRA_REPLAY_BRIDGE_CONTROL_URL", "").strip()
+        replay_bridge_gateway_url()
+        or os.getenv("LYRA_REPLAY_BRIDGE_CONTROL_URL", "").strip()
         or os.getenv("LYRA_PLATFORM_URL", "").strip()
         or f"http://127.0.0.1:{configured_backend_port()}"
     ).rstrip("/")
@@ -46,3 +47,18 @@ def replay_bridge_control_plane_url() -> str:
             "LYRA_REPLAY_BRIDGE_CONTROL_URL must not contain credentials, a query, or a fragment"
         )
     return configured
+
+
+def replay_bridge_gateway_url() -> str:
+    configured = os.getenv("LYRA_REPLAY_BRIDGE_GATEWAY_URL", "").strip().rstrip("/")
+    if not configured:
+        return ""
+    parsed = urlparse(configured)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise RuntimeError("LYRA_REPLAY_BRIDGE_GATEWAY_URL must be an absolute http(s) URL without credentials, query or fragment")
+    return configured
+
+
+def configured_replay_bridge_port() -> int:
+    parsed = urlparse(replay_bridge_control_plane_url())
+    return parsed.port or (443 if parsed.scheme == "https" else 80)

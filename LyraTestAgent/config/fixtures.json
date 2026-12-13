@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "fixtures": [
+    {
+      "id": "minimal_world",
+      "version": 1,
+      "description": "Isolated CQTest world with an owned actor; no player, Experience or equipment.",
+      "includes": [
+        "Components/ActorTestSpawner.h",
+        "GameFramework/Actor.h"
+      ],
+      "provides": [
+        "world",
+        "actor"
+      ],
+      "objects": {
+        "World": "UWorld*",
+        "Owner": "AActor*"
+      },
+      "members": "TUniquePtr<FActorTestSpawner> FixtureSpawner;\nUWorld* World = nullptr;\nAActor* Owner = nullptr;",
+      "setup": "FixtureSpawner = MakeUnique<FActorTestSpawner>();\nFixtureSpawner->InitializeGameSubsystems();\nWorld = &FixtureSpawner->GetWorld();\nOwner = &FixtureSpawner->SpawnActor<AActor>();\nASSERT_THAT(IsNotNull(World));\nASSERT_THAT(IsNotNull(Owner));",
+      "teardown": "Owner = nullptr;\nWorld = nullptr;\nFixtureSpawner.Reset();",
+      "deferred_body": false
+    },
+    {
+      "id": "inventory_component",
+      "version": 1,
+      "description": "Isolated actor with a registered inventory component; initially empty, no equipped weapon.",
+      "includes": [
+        "Components/ActorTestSpawner.h",
+        "GameFramework/Actor.h",
+        "Inventory/LyraInventoryManagerComponent.h"
+      ],
+      "provides": [
+        "world",
+        "actor",
+        "inventory_component"
+      ],
+      "objects": {
+        "World": "UWorld*",
+        "Owner": "AActor*",
+        "Inventory": "ULyraInventoryManagerComponent*"
+      },
+      "members": "TUniquePtr<FActorTestSpawner> FixtureSpawner;\nUWorld* World = nullptr;\nAActor* Owner = nullptr;\nULyraInventoryManagerComponent* Inventory = nullptr;",
+      "setup": "FixtureSpawner = MakeUnique<FActorTestSpawner>();\nFixtureSpawner->InitializeGameSubsystems();\nWorld = &FixtureSpawner->GetWorld();\nOwner = &FixtureSpawner->SpawnActor<AActor>();\nInventory = NewObject<ULyraInventoryManagerComponent>(Owner, TEXT(\"FixtureInventory\"));\nASSERT_THAT(IsNotNull(Inventory));\nOwner->AddInstanceComponent(Inventory);\nInventory->RegisterComponent();\nASSERT_THAT(IsTrue(Inventory->IsRegistered()));",
+      "teardown": "Inventory = nullptr;\nOwner = nullptr;\nWorld = nullptr;\nFixtureSpawner.Reset();",
+      "deferred_body": false
+    },
+    {
+      "id": "gameplay_map",
+      "version": 2,
+      "description": "Explicit map, loaded Experience and possessed Lyra character; equipment/input readiness is a separate requirement.",
+      "includes": [
+        "Components/MapTestSpawner.h",
+        "Character/LyraCharacter.h",
+        "GameFramework/GameStateBase.h",
+        "GameModes/LyraExperienceManagerComponent.h"
+      ],
+      "provides": [
+        "world",
+        "experience",
+        "controlled_character"
+      ],
+      "objects": {
+        "World": "UWorld*",
+        "Player": "ALyraCharacter*"
+      },
+      "members": "TUniquePtr<FMapTestSpawner> FixtureSpawner;\nUWorld* World = nullptr;\nALyraCharacter* Player = nullptr;",
+      "setup": "FixtureSpawner = MakeUnique<FMapTestSpawner>(TEXT(\"{{map_directory}}\"), TEXT(\"{{map_name}}\"));\nFixtureSpawner->AddWaitUntilLoadedCommand(TestRunner, FTimespan::FromSeconds({{timeout_seconds}}));\nTestCommandBuilder.Until(TEXT(\"Fixture: Experience and possessed Lyra character\"), [this]() {\n    World = &FixtureSpawner->GetWorld();\n    AGameStateBase* State = World->GetGameState();\n    ULyraExperienceManagerComponent* Experience = State ? State->FindComponentByClass<ULyraExperienceManagerComponent>() : nullptr;\n    Player = Cast<ALyraCharacter>(FixtureSpawner->FindFirstPlayerPawn());\n    return Experience && Experience->IsExperienceLoaded() && Player && Player->GetController();\n}, FTimespan::FromSeconds({{timeout_seconds}}));",
+      "teardown": "Player = nullptr;\nWorld = nullptr;\nFixtureSpawner.Reset();",
+      "deferred_body": true,
+      "runtime_requirements": {
+        "rendering": true
+      }
+    },
+    {
+      "id": "network",
+      "version": 1,
+      "enabled": false,
+      "unavailable_reason": "Network fixture requires an explicitly configured server/client runner and ENABLE_SHOOTERTESTS_NETWORK_TEST; single-world templates cannot provide remote replication evidence."
+    }
+  ]
+}

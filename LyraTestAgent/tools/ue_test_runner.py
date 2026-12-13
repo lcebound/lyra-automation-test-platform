@@ -43,10 +43,11 @@ def run_automation_test(
         config["editor_cmd"],
         config["project_path"],
         *_context_args(patch_text),
+        *_editor_service_args(config),
         "-unattended",
         "-buildmachine",
         "-nop4",
-        "-NullRHI",
+        *_rendering_args(patch_text),
         *([] if config.get("headless_audio_enabled") else ["-nosound"]),
         "-stdout",
         "-FullStdOutLogOutput",
@@ -149,14 +150,12 @@ def evaluate_automation_result(
     completion_results = _matching_completion_results(combined, automation_name)
     accepted_results = {"success", "passed", "succeeded", "成功"}
     success_patterns = (
-        rf"Test Completed\.\s*Result=\{{(?:Success|Passed|Succeeded|成功)\}}[^\n]*{escaped}",
-        rf"{escaped}[^\n]*(?:Result=\{{(?:Success|Passed|Succeeded|成功)\}}|Result=(?:Success|Passed|Succeeded|成功))",
-        rf"(?:Automation Test Succeeded|Test succeeded)[^\n]*{escaped}",
+        rf"(?:Automation Test Succeeded|Test succeeded)[^\n]*{escaped}(?=$|[\s}}])",
     )
     explicit_success = (
         bool(completion_results)
         and all(result.casefold() in accepted_results for result in completion_results)
-    ) or any(re.search(pattern, combined, flags=re.I) for pattern in success_patterns)
+    ) if completion_results else any(re.search(pattern, combined, flags=re.I | re.M) for pattern in success_patterns)
     reasons: list[str] = []
     if returncode != 0:
         reasons.append(f"Unreal process returned {returncode}.")
@@ -185,8 +184,12 @@ def _matching_completion_results(text: str, automation_name: str) -> list[str]:
         match = re.search(r"Result=\{([^}]+)\}", line, flags=re.I)
         if match:
             result = match.group(1).strip()
-            path_match = re.search(r"Path=\{([^}]+)\}", line, flags=re.I)
-            path = path_match.group(1).strip() if path_match else line.strip()
+            path_match = re.search(r"Path=\{([^}]+)\}", line, flags=re.I) or re.search(r"Name=\{([^}]+)\}", line, flags=re.I)
+            if not path_match:
+                continue
+            path = path_match.group(1).strip()
+            if path.casefold() != requested and not path.casefold().startswith(requested + "."):
+                continue
             key = (path.casefold(), result.casefold())
             if key not in seen:
                 seen.add(key)
@@ -211,9 +214,10 @@ def run_automation_discovery(
         config["editor_cmd"],
         config["project_path"],
         *_context_args(patch_text),
+        *_editor_service_args(config),
         "-unattended",
         "-nop4",
-        "-NullRHI",
+        *_rendering_args(patch_text),
         "-stdout",
         "-FullStdOutLogOutput",
         "-ExecCmds=Automation List",
@@ -287,11 +291,25 @@ def _automation_list_contains(output: str, automation_name: str) -> bool:
     return False
 
 
+def _editor_service_args(config: dict[str, object]) -> list[str]:
+    # Command-line overrides affect this automation process only. Interactive
+    # editor settings and the source project's config files stay untouched.
+    if config.get("automation_mcp_server_enabled") is True:
+        return []
+    return ["-ini:EditorPerProjectUserSettings:[/Script/ModelContextProtocolEngine.ModelContextProtocolSettings]:bAutoStartServer=False"]
+
+
 def _context_args(patch_text: str) -> list[str]:
     text = strip_cpp_comments(added_text_from_patch(patch_text))
     if "EAutomationTestFlags::ClientContext" in text:
         return ["-game"]
     return []
+
+
+def _rendering_args(patch_text: str) -> list[str]:
+    from LyraTestAgent.tools.fixture_library import rendering_required_for_patch
+
+    return ["-RenderOffScreen"] if rendering_required_for_patch(patch_text) else ["-NullRHI"]
 
 
 def _safe_name(value: str) -> str:

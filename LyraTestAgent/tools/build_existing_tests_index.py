@@ -13,7 +13,7 @@ from typing import Any
 from sqlalchemy import create_engine, text
 
 from LyraTestAgent.tools.semantic_resolver import semantic_keys
-from LyraTestAgent.tools.test_ir import method_ir, parse_test_classes
+from LyraTestAgent.tools.test_ir import method_ir, parse_test_classes, matching_brace
 
 
 TEST_PATTERNS = ["Source/**/Tests/**/*.cpp", "Plugins/**/Tests/**/*.cpp", "Source/**/*Test*.cpp"]
@@ -23,6 +23,7 @@ CQTEST_IMPLEMENTATION_PATTERNS = [
     "Source/LyraGame/Tests/**/*Test*.cpp",
 ]
 _CQTEST_INDEX_BUILD_LOCK = threading.Lock()
+CQTEST_METHOD_SCHEMA_VERSION = 4
 EXECUTION_CONTROLLER_PATTERNS = ["Source/LyraGame/Tests/**/*.cpp", "Source/LyraGame/Tests/**/*.h"]
 MACRO_RE = re.compile(r"\b(TEST_CLASS|TEST_METHOD|ACTOR_ANIMATION(?:_NETWORK)?_TEST(?:_WITH_FLAGS)?|IMPLEMENT_SIMPLE_AUTOMATION_TEST|IMPLEMENT_COMPLEX_AUTOMATION_TEST|BEGIN_DEFINE_SPEC|CQTEST)\b")
 CLASS_RE = re.compile(r"\b[UFAS][A-Za-z][A-Za-z0-9_]+\b")
@@ -127,6 +128,8 @@ def build_cqtest_implementation_index(project_root: Path) -> list[dict[str, obje
 
 def build_cqtest_method_index(project_root: Path) -> list[dict[str, object]]:
     """Index each TEST_METHOD independently so retrieval can select behavior, not a whole file."""
+    from LyraTestAgent.tools.project_metadata import module_for_file
+
     entries: list[dict[str, object]] = []
     for implementation in build_cqtest_implementation_index(project_root):
         relative = str(implementation.get("file") or "")
@@ -141,18 +144,22 @@ def build_cqtest_method_index(project_root: Path) -> list[dict[str, object]]:
             if not name or not block:
                 continue
             class_info = _owning_test_class(classes, int(method.get("line") or 0))
+            class_info = {**class_info, "support_text": text[:min(
+                (int(item.get("start") or 0) for item in parse_test_classes(text)), default=0,
+            )]}
             is_automation = implementation.get("type") == "AutomationTestImplementation"
             ir = method_ir(block, class_info)
             entries.append(
                 {
                     "id": f"{relative}::{name}",
+                    "schema_version": CQTEST_METHOD_SCHEMA_VERSION,
                     "name": name,
                     "run_filter": name,
                     "file": relative,
                     "line": method.get("line") or 0,
                     "type": "AutomationTestMethod" if is_automation else "CQTestMethod",
                     "source": "automation_test_method" if is_automation else "cqtest_method",
-                    "module": implementation.get("module") or "",
+                    "module": module_for_file(path, project_root),
                     "class_name": class_info.get("class_name") or "",
                     "class_macro": class_info.get("macro") or "",
                     "test_dir": class_info.get("test_dir") or "",
@@ -211,6 +218,12 @@ def _cqtest_index_rebuild_reason(
         return "cqtest_implementation_index_missing"
     if not methods_output.exists() or methods_output.stat().st_size == 0:
         return "cqtest_method_index_missing"
+    first_line = next((line for line in methods_output.read_text(encoding="utf-8").splitlines() if line.strip()), "{}")
+    try:
+        if json.loads(first_line).get("schema_version") != CQTEST_METHOD_SCHEMA_VERSION:
+            return "cqtest_method_schema_changed"
+    except (ValueError, AttributeError):
+        return "cqtest_method_schema_changed"
     source_files = {
         path
         for pattern in CQTEST_IMPLEMENTATION_PATTERNS
@@ -351,6 +364,8 @@ def _test_classes(text: str) -> list[dict[str, object]]:
             "cloneable": bool(item.get("cloneable")),
             "base_fixture": item.get("base_fixture") or "",
             "setup_text": item.get("setup_text") or "",
+            "teardown_text": item.get("teardown_text") or "",
+            "class_text": item.get("class_text") or "",
         }
         for item in parse_test_classes(text)
     ]
@@ -398,15 +413,8 @@ def _extract_test_method(text: str, method_name: str, class_name: str = "") -> s
     if not match:
         return ""
     open_index = text.find("{", match.start())
-    depth = 0
-    for index in range(open_index, len(text)):
-        if text[index] == "{":
-            depth += 1
-        elif text[index] == "}":
-            depth -= 1
-            if depth == 0:
-                return text[match.start() : index + 1]
-    return ""
+    closing = matching_brace(text, open_index)
+    return text[match.start():closing + 1] if closing >= 0 else ""
 
 
 def _owning_test_class(classes: list[object], method_line: int) -> dict[str, object]:

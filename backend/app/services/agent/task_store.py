@@ -11,12 +11,13 @@ from app.database import Database
 
 
 class AgentTaskStore:
-    def __init__(self, database: Database | Path) -> None:
+    def __init__(self, database: Database | Path, *, migrate_legacy: bool = True) -> None:
         self.database = database if isinstance(database, Database) else Database.for_sqlite(database)
         self.path = self.database.sqlite_path
         self._lock = threading.RLock()
         self.database.initialize_schema()
-        self._migrate_legacy_sqlite_tasks()
+        if migrate_legacy:
+            self._migrate_legacy_sqlite_tasks()
 
     def _migrate_legacy_sqlite_tasks(self) -> None:
         if self.database.dialect != "sqlite":

@@ -157,9 +157,11 @@ def expression_origin(expression: str, function: str, variables: dict[str, int],
     # Do not borrow an observed argument from a helper that returns a constant
     # or whose parameter-to-return relationship has not been proved.
     for name in helpers:
-        if name in seen or observed_expression(name + "()", [function], set(), helpers, seen):
-            continue
         calls = list(re.finditer(api_call_pattern(name), expression))
+        if not calls:
+            continue
+        if name not in seen and observed_expression(name + "()", [function], set(), helpers, seen):
+            continue
         for call in reversed(calls):
             depth, end = 1, call.end()
             while end < len(expression) and depth:

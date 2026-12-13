@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "profiles": [
+    {
+      "id": "standalone_gameplay",
+      "select_any_capability": ["weapon", "movement", "damage", "health", "input_action", "interaction"],
+      "environment": {
+        "fixture_id": "gameplay_map",
+        "map_directory": "/ShooterTests/Maps",
+        "map_name": "L_ShooterTest_FireWeapon"
+      },
+      "provides": ["world", "experience", "controlled_character"],
+      "purpose": "Project standalone gameplay test environment; equipment and gameplay state require independent preparation and observation."
+    },
+    {
+      "id": "isolated_inventory",
+      "select_any_capability": ["inventory"],
+      "environment": {"fixture_id": "inventory_component"},
+      "provides": ["world", "actor", "inventory_component"]
+    },
+    {
+      "id": "isolated_component",
+      "select_any_capability": ["component_fixture", "gameplay_tag"],
+      "environment": {"fixture_id": "minimal_world"},
+      "provides": ["world", "actor"]
+    }
+  ]
+}

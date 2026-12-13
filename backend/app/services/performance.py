@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import random
 import re
-import subprocess
+from app.services.device_access import subprocess
 import time
 import csv
 import math
@@ -65,7 +65,8 @@ class PerformanceCollector:
                     temperature_c=round(random.uniform(35, 43), 2),
                 )
             )
-        return samples
+        from app.services.performance_delivery import emit_samples
+        return emit_samples(samples)
 
     def capture_android_snapshot(
         self,
@@ -101,7 +102,8 @@ class PerformanceCollector:
             )
         sample.provider_capabilities = capabilities
         sample.environment = self._android_environment(adb_service, device_id)
-        return [sample]
+        from app.services.performance_delivery import emit_samples
+        return emit_samples([sample])
 
     def reset_android_frame_stats(
         self,
@@ -135,7 +137,8 @@ class PerformanceCollector:
         cpu_delta = max(0.0, second["cpu_seconds"] - (first if same_process else second)["cpu_seconds"])
         logical_processors = max(1, self._logical_processor_count())
         cpu_percent = (cpu_delta / sample_seconds / logical_processors) * 100.0
-        return [
+        from app.services.performance_delivery import emit_samples
+        return emit_samples([
             PerformanceSample(
                 timestamp=datetime.now(timezone.utc).isoformat(),
                 platform=platform,
@@ -146,7 +149,7 @@ class PerformanceCollector:
                 memory_mb=round(second["memory_mb"], 2),
                 temperature_c=0.0,
             )
-        ]
+        ])
 
     def start_unreal_trace_server(self, engine_root: Path, store_dir: Path) -> str:
         server = engine_root / "Engine" / "Binaries" / "Win64" / "UnrealTraceServer.exe"
@@ -254,7 +257,8 @@ class PerformanceCollector:
             first.trace_duration_seconds = float(metrics.get("trace_duration_seconds", 0) or 0)
             first.trace_analysis_source = metrics.get("trace_analysis_source", "")
             first.trace_export_dir = str(trace_export_dir)
-            return samples
+            from app.services.performance_delivery import emit_samples
+            return emit_samples(samples)
 
         sample = PerformanceSample(
             timestamp=datetime.now(timezone.utc).isoformat(),
@@ -270,9 +274,8 @@ class PerformanceCollector:
         sample.trace_duration_seconds = float(metrics.get("trace_duration_seconds", 0) or 0)
         sample.trace_analysis_source = metrics.get("trace_analysis_source", "")
         sample.trace_export_dir = metrics.get("trace_export_dir", "")
-        return [
-            sample
-        ]
+        from app.services.performance_delivery import emit_samples
+        return emit_samples([sample])
 
     def samples_from_csv_profiler(
         self,
@@ -320,7 +323,8 @@ class PerformanceCollector:
         first.avg_server_tick_ms = float(metrics.get("avg_server_tick_ms", 0.0))
         first.perf_report_dir = metrics.get("perf_report_dir", "")
         first.perf_report_files = metrics.get("perf_report_files", [])
-        return samples
+        from app.services.performance_delivery import emit_samples
+        return emit_samples(samples)
 
     def find_csv_profiler_files(self, upload_dir: Path) -> list[Path]:
         if not upload_dir.exists():

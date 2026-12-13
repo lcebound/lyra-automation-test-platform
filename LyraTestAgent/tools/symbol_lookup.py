@@ -2,12 +2,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 from pathlib import Path
 from typing import Any
 
-from LyraTestAgent.tools.domain_terms import expand_query
-from LyraTestAgent.tools.intent_analyzer import analyze_intent
 from LyraTestAgent.tools.testspec import TestSpec
 
 
@@ -18,26 +15,55 @@ def symbol_lookup(symbol_name: str, index_path: Path) -> dict[str, object] | Non
     return None
 
 
-def search_lyra_source(query: str, index_path: Path, limit: int = 10) -> list[dict[str, object]]:
-    intent = analyze_intent(query)
-    expanded_query = " ".join([expand_query(query), *intent.source_keywords])
-    tokens = _tokens(expanded_query)
-    scored: list[tuple[int, dict[str, object]]] = []
+def source_documents(index_path: Path):
+    """Keep declarations with their owner and module; never treat private APIs as callable."""
+    from LyraTestAgent.tools.api_capabilities import load_api_catalog
+    from LyraTestAgent.tools.semantic_resolver import SEMANTIC_TERMS
+
+    annotations = {(item.get("symbol"), item.get("header")): item for item in load_api_catalog()
+                   if item.get("origin") == "indexed"}
+    documents = []
     for entry in _read_jsonl(index_path):
-        if _is_noise_symbol(entry):
-            continue
-        haystack = " ".join(str(value) for value in entry.values())
-        score = len(tokens & _tokens(haystack))
-        score += _symbol_relevance_boost(query.lower(), tokens, entry, intent.source_keywords)
-        if score >= 3:
-            enriched = dict(entry)
-            enriched["retrieval"] = {
-                "score": score,
-                "matched_terms": sorted(token for token in tokens if token in haystack.lower())[:20],
-            }
-            scored.append((score, enriched))
+        if not _is_noise_symbol(entry):
+            annotation = annotations.get((entry.get("symbol"), entry.get("header")), {})
+            if annotation and annotation.get("source_revision") == entry.get("source_revision"):
+                entry = {**entry, "capabilities": annotation["capabilities"],
+                         "usage_notes": annotation.get("usage_notes") or []}
+            lines = [f"{entry.get('symbol', '')} : {entry.get('parent', '')}",
+                     f"module {entry.get('module', '')} header {entry.get('header', '')}",
+                     " ".join(entry.get("keywords") or [])]
+            details = entry.get("function_details") or []
+            for detail in details:
+                lines.extend(f"{entry.get('symbol', '')} {detail.get('access', 'unknown')}: {declaration}"
+                             for declaration in detail.get("declarations") or [detail.get("name", "")])
+            if not details:
+                lines.extend(str(function) for function in entry.get("functions") or [])
+            for capability, roles in entry.get("capabilities", {}).items():
+                labels = " ".join(SEMANTIC_TERMS.get(capability, (capability,)))
+                for role, functions in roles.items():
+                    lines.append(f"Capability {labels} role {role}: {', '.join(functions)}")
+            lines.extend(entry.get("usage_notes") or [])
+            text = "\n".join(lines)
+            documents.append((entry, text))
+    return documents
+
+
+def search_lyra_source(
+    query: str, index_path: Path, limit: int = 10, *, retrieval_mode: str | None = None
+) -> list[dict[str, object]]:
+    from LyraTestAgent.tools.hybrid_search import rank_documents
+
+    documents = source_documents(index_path)
+    ranked = rank_documents(query, [text for _, text in documents], kind="sources", mode=retrieval_mode)
+    scored = []
+    for position, evidence in ranked:
+        entry, _ = documents[position]
+        # Module preference is only a tie-breaker after a real query match.
+        score = float(evidence["score"]) - (0.10 if entry.get("module") == "LyraEditor" else 0.0)
+        if score >= 0.20:
+            scored.append((score, {**entry, "retrieval": {**evidence, "score": round(score, 6)}}))
     scored.sort(key=lambda item: item[0], reverse=True)
-    return [entry for _, entry in scored[:limit]]
+    return [entry for _, entry in scored[: max(0, limit)]]
 
 
 def augment_sources_for_testspec(
@@ -56,10 +82,13 @@ def augment_sources_for_testspec(
         if not _is_noise_symbol(source)
     }
     selected: dict[tuple[str, str], dict[str, Any]] = {}
+    pools: list[list[tuple[str, str]]] = []
+    existing_keys: list[tuple[str, str]] = []
     for source in existing_sources:
         key = (str(source.get("symbol") or ""), str(source.get("header") or ""))
         if key in fresh_by_key:
-            selected[key] = dict(fresh_by_key[key])
+            selected[key] = {**fresh_by_key[key], "retrieval": dict(source.get("retrieval") or {})}
+            existing_keys.append(key)
     requirements = [
         *((f"ARRANGE-{index}", text) for index, text in enumerate(testspec.arrange, 1)),
         *((f"ACT-{index}", text) for index, text in enumerate(testspec.act, 1)),
@@ -68,7 +97,12 @@ def augment_sources_for_testspec(
     if testspec.source_dependencies:
         requirements.insert(0, ("DEPENDENCIES", " ".join(testspec.source_dependencies)))
     for requirement_id, query in requirements:
-        for source in search_lyra_source(query, index_path, limit=per_requirement_limit):
+        focused = search_lyra_source(query, index_path, limit=per_requirement_limit)
+        if requirement_id == "DEPENDENCIES":
+            exact = [source for source in indexed_sources if source.get("symbol") in testspec.source_dependencies]
+            focused = [*exact, *focused]
+        pool = []
+        for source in focused:
             key = (str(source.get("symbol") or ""), str(source.get("header") or ""))
             if not any(key):
                 continue
@@ -81,7 +115,18 @@ def augment_sources_for_testspec(
                 matched.append(requirement_id)
             retrieval["matched_requirements"] = matched
             selected[key]["retrieval"] = retrieval
-    return list(selected.values())[: max(1, limit)]
+            if key not in pool:
+                pool.append(key)
+        pools.append(pool)
+    # One best source per requirement before second choices or generic hits.
+    # This includes late assertions and explicit symbol dependencies.
+    chosen: list[tuple[str, str]] = []
+    for rank in range(max((len(pool) for pool in pools), default=0)):
+        for pool in pools:
+            if rank < len(pool) and pool[rank] not in chosen:
+                chosen.append(pool[rank])
+    chosen.extend(key for key in existing_keys if key not in chosen)
+    return [selected[key] for key in chosen[:max(0, limit)]]
 
 
 def get_module_dependency(module_name: str, index_path: Path) -> dict[str, object] | None:
@@ -104,80 +149,9 @@ def _read_jsonl(path: Path) -> list[dict[str, object]]:
     return entries
 
 
-def _default_source_references(index_path: Path, limit: int) -> list[dict[str, object]]:
-    preferred = (
-        "ULyraHeroComponent",
-        "ULyraCharacterMovementComponent",
-        "ALyraCharacter",
-        "ULyraGameplayAbility_RangedWeapon",
-        "ULyraWeaponInstance",
-        "ULyraAbilitySystemComponent",
-        "ULyraHealthComponent",
-        "ULyraEquipmentManagerComponent",
-    )
-    entries = _read_jsonl(index_path)
-    by_symbol = {str(entry.get("symbol") or ""): entry for entry in entries if not _is_noise_symbol(entry)}
-    selected = [by_symbol[symbol] for symbol in preferred if symbol in by_symbol]
-    if len(selected) >= limit:
-        return selected[:limit]
-    selected_ids = {id(entry) for entry in selected}
-    for entry in entries:
-        if _is_noise_symbol(entry):
-            continue
-        if id(entry) not in selected_ids and entry.get("symbol"):
-            selected.append(entry)
-        if len(selected) >= limit:
-            break
-    return selected
-
-
 def _is_noise_symbol(entry: dict[str, object]) -> bool:
     symbol = str(entry.get("symbol") or "").strip().lower()
     return symbol in {"", "used"}
-
-
-def _symbol_relevance_boost(
-    query_text: str,
-    tokens: set[str],
-    entry: dict[str, object],
-    capability_keywords: list[str],
-) -> int:
-    symbol = str(entry.get("symbol") or "").lower()
-    header = str(entry.get("header") or "").lower()
-    functions = " ".join(str(item) for item in entry.get("functions", []) or []).lower()
-    keywords = " ".join(str(item) for item in entry.get("keywords", []) or []).lower()
-    focused_text = " ".join([symbol, header, functions, keywords])
-    score = sum(2 for token in tokens if token in focused_text)
-    if str(entry.get("type") or "").upper() == "UCLASS":
-        score += 1
-    module = str(entry.get("module") or "").lower()
-    if module == "lyragame" or "/lyragame/" in header:
-        score += 3
-    if module == "lyraeditor" or "/lyraeditor/" in header:
-        score -= 4
-    score += min(12, sum(2 for keyword in capability_keywords if keyword.lower() in focused_text))
-    behavior_boosts = [
-        (("jump", "跳"), ("jump", "canjump", "character", "movement", "hero"), 5),
-        (("crouch", "蹲"), ("crouch", "input_crouch", "character", "movement", "hero"), 5),
-        (("move", "movement", "移动", "往前", "向前"), ("move", "movement", "input_move", "character", "pawn", "hero"), 4),
-        (("fire", "shoot", "开火", "射击"), ("weapon", "rangedweapon", "fire", "ability", "equipment"), 4),
-        (("damage", "health", "伤害", "生命值"), ("damage", "health", "ability", "gameplay"), 4),
-        (("drop", "discard", "丢弃", "扔掉"), ("unequip", "remove", "equipment", "inventory", "weapon"), 6),
-        (("pickup", "pick up", "捡起", "拾取"), ("pickup", "inventory", "equipment", "item", "weapon"), 6),
-    ]
-    for query_terms, source_terms, boost in behavior_boosts:
-        if any(term in query_text for term in query_terms) and any(term in focused_text for term in source_terms):
-            score += boost
-    return score
-
-
-def _tokens(value: str) -> set[str]:
-    stopwords = {"lyra", "cqtest", "生成", "一个", "测试", "用例"}
-    return {
-        token.lower()
-        for token in re.findall(r"[A-Za-z0-9_\u4e00-\u9fff]+", value)
-        if len(token) > 1 and token.lower() not in stopwords
-    }
 
 
 def main() -> None:

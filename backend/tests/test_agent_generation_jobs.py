@@ -30,8 +30,9 @@ class AgentGenerationJobsTests(unittest.TestCase):
         self.database.engine.dispose()
         self.temp.cleanup()
 
-    def make_agent(self):
-        return AgentOrchestrator(database=self.database, workspace_root=self.root, job_queue=self.queue)
+    def make_agent(self, *, restore_records=True):
+        return AgentOrchestrator(database=self.database, workspace_root=self.root, job_queue=self.queue,
+            restore_records=restore_records)
 
     def review_task(self):
         return self.agent.import_testspec(AgentTaskRequest(message="Fire weapon", context={"generation_policy": {"token_budget": 1000}}), {
@@ -89,6 +90,8 @@ class AgentGenerationJobsTests(unittest.TestCase):
         task = self.review_task().task
         record = self.agent._refresh_record(task.id)
         record.status = 'COMPLETED_UNVERIFIED'
+        record.patch_guard = {'status': 'pass'}
+        record.human_review['patch_approved'] = True
         record.execution = {
             'build': {'executed':False,'passed':True,'status':'staged_editor_baseline'},
             'target_module_build': {'executed':True,'passed':True,'module':'ShooterTestsRuntime'},
@@ -110,7 +113,8 @@ class AgentGenerationJobsTests(unittest.TestCase):
     def test_fresh_worker_resumes_and_api_process_observes_results(self):
         task = self.review_task().task
         self.agent.generation_jobs.submit(task.id, "approve_testspec", {"edited_testspec": task.result["testspec"]})
-        restarted = self.make_agent()
+        restarted = self.make_agent(restore_records=False)
+        self.assertEqual(restarted._records, {})
         restarted._generate_patch_for_record = lambda record, feedback: self.generated(restarted, record, feedback)
         self.assertTrue(self.worker(restarted).run_once())
         self.assertEqual(self.agent.get_task_response(task.id).task.status, "PATCH_REVIEW_REQUIRED")
@@ -124,7 +128,8 @@ class AgentGenerationJobsTests(unittest.TestCase):
         scope = f"agent:{task.id}:{submitted.task.result['pending_operation']['operation_id']}"
         self.assertNotIn(task.id, self.agent.generation_jobs.credentials)
         self.assertNotIn("worker-private-key", str(self.agent._records[task.id].context))
-        restarted = self.make_agent()
+        restarted = self.make_agent(restore_records=False)
+        self.assertEqual(restarted._records, {})
 
         def generate(record, feedback):
             self.assertEqual(record.context["llm"]["api_key"], "worker-private-key")

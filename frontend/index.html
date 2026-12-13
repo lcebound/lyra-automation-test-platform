@@ -219,6 +219,15 @@
 玩家使用当前装备武器开火。
 开火成功后，当前武器弹药减少，其他背包物品状态不变。</textarea></label>
               <label><span>目标平台</span><select id="testDesignPlatformInput"><option value="windows,android">Android + Windows</option><option value="windows">Windows</option><option value="android">Android</option></select></label>
+              <details class="field-wide"><summary>游戏规则与适用版本（可选）</summary><div class="form-grid">
+                <label><span>游戏标识</span><input id="testDesignGameIdInput" placeholder="例如 lyra" /></label>
+                <label><span>游戏版本</span><input id="testDesignGameVersionInput" placeholder="填写本次测试的准确版本" /></label>
+                <label><span>游戏模式</span><input id="testDesignGameModeInput" placeholder="例如团队竞技；通用规则可留空" /></label>
+                <label><span>规则来源及修订号</span><input id="testDesignRuleSourceInput" placeholder="例如战斗设计文档 §3，修订 12" /></label>
+                <label class="field-wide"><span>相关玩法规则</span><textarea id="testDesignRulesInput" rows="5" placeholder="补充需求涉及的前置状态、行为限制、状态转换和预期结果；不同规则以空行分隔。只填写规则信息。"></textarea></label>
+                <label class="switch-row field-wide"><input id="testDesignRulesConfirmedInput" type="checkbox" /><span>已确认补充规则适用于上述游戏、版本和模式</span></label>
+                <small class="field-wide">指定游戏和版本后，也会查找规则库中的适用规则。规则冲突或关键预期缺失时，将请求确认。</small>
+              </div></details>
               <fieldset class="generation-strategy field-wide"><legend>生成策略</legend><label><input type="radio" name="test_design_strategy" value="single" checked /><span><strong>标准模式</strong><small>多阶段、逐 Unit 生成，成本更低</small></span></label><label><input type="radio" name="test_design_strategy" value="multi_agent" /><span><strong>多 Agent 协同</strong><small>按 Unit 并发调用专业 Writer，质量门禁不变</small></span></label></fieldset>
               <label><span>最大并发</span><input id="testDesignConcurrencyInput" type="number" min="1" max="8" value="3" /></label>
               <label><span>模型 token 预算</span><input id="testDesignTokenBudgetInput" type="number" min="1000" max="2000000" step="1000" value="200000" /></label>
@@ -403,12 +412,12 @@
                   <div class="load-form-grid">
                     <label class="load-span-2"><span>场景名称</span><input id="loadTestName" value="Lyra 玩家连接阶梯压测" required /></label>
                     <label><span>执行模式</span><select id="loadTestExecutor"><option value="unreal_headless" selected>真实 Win64 Bot</option><option value="simulated">模拟流程</option></select></label>
-                    <label><span>玩家行为</span><select id="loadTestBehavior"><option value="movement" selected>联网移动（先验证连接与同步）</option><option value="scripted_combat">联网脚本战斗（固定序列）</option><option value="autonomous_combat">联网自主战斗（状态机）</option><option value="mixed">移动 + 联网自主战斗</option></select></label>
+                    <label><span>玩家行为</span><select id="loadTestBehavior"><option value="movement" selected>联网移动（先验证连接与同步）</option><option value="scripted_combat">联网脚本战斗（固定序列）</option><option value="autonomous_combat">联网自主战斗（Lyra 原生行为树）</option><option value="mixed">移动 + 联网自主战斗</option></select></label>
                     <label id="loadTestCombatRatioField"><span>战斗玩家占比</span><div class="fault-input-unit"><input id="loadTestCombatRatio" type="number" min="1" max="99" value="50" /><em>%</em></div></label>
                     <details id="loadTestAutonomousFields" class="load-advanced-fields load-span-full"><summary>自主战斗参数 <span>距离与开火节奏</span></summary><div class="load-conditional-grid">
-                      <label><span>自主战斗保持距离</span><div class="fault-input-unit"><input id="loadTestCombatDistance" type="number" min="100" max="10000" value="1400" required /><em>uu</em></div></label>
+                      <label><span>战斗选点偏好距离</span><div class="fault-input-unit"><input id="loadTestCombatDistance" type="number" min="100" max="10000" value="1400" required /><em>uu</em></div></label>
                       <label><span>自主战斗开火间隔</span><div class="fault-input-unit"><input id="loadTestFireInterval" type="number" min="0.05" max="10" step="0.05" value="0.35" required /><em>秒</em></div></label>
-                      <div class="load-inline-note load-span-full"><strong>自主战斗</strong><span>玩家自动选敌、移动、瞄准和开火，死亡后等待复活。</span></div>
+                      <div class="load-inline-note load-span-full"><strong>自主战斗</strong><span>使用 Lyra 原生行为树与 EQS 决策，通过真实客户端执行移动、瞄准、开火和换弹，复活后继续。</span></div>
                     </div></details>
                     <input id="loadTestDispatch" type="hidden" value="local" />
                   </div>
@@ -488,9 +497,10 @@
         </section>
       </main>
     </div>
-    <script src="./api-client.js?v=20260821-test-knowledge-v2"></script>
+    <script src="./api-client.js?v=20261103-device-http"></script>
     <script src="./test-generation.js?v=20261008-test-generation-v2"></script>
     <script src="./agent-connection.js?v=20261009-service-connections"></script>
-    <script src="./app.js?v=20261012-load-workspace"></script>
+    <script src="./device-monitor.js?v=20261103-device-http"></script>
+    <script src="./app.js?v=20261103-device-health"></script>
   </body>
 </html>

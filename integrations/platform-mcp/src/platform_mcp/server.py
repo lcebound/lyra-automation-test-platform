@@ -120,6 +120,22 @@ async def gt_runs_get(run_id: str, project_id: str | None = None) -> dict[str, A
 
 
 @mcp.tool()
+async def chaos_run_get(run_id: str) -> dict[str, Any]:
+    """Read a native chaos run by its UUID: case, injected faults, measured assertions and cleanup.
+
+    For an integration event, use observation.native_reference.id, not the external run-* ID.
+    The returned object is the platform's original chaos report, without conversion.
+    """
+    return await client.get(f"/api/chaos/runs/{run_id}")
+
+
+@mcp.tool()
+async def chaos_run_observations(run_id: str, offset: int = 0, limit: int = 50) -> dict[str, Any]:
+    """Read original chronological chaos observations, including fault started/stopped receipts and assertions."""
+    return await client.get(f"/api/chaos/runs/{run_id}/observations", params={"offset": offset, "limit": limit})
+
+
+@mcp.tool()
 async def gt_runs_find_by_action(
     action_id: str, project_id: str | None = None
 ) -> dict[str, Any]:

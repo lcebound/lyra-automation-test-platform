@@ -23,6 +23,7 @@ SYSTEM_PROMPT = """你是 LyraTestAgent 的测试规格规划器，负责把自�
 8. source_dependencies 必须从上下文 related_sources 的 symbol 中选择。
 9. similar_tests 必须使用可读测试名称/说明，不要输出 platform:... -> implementation:...。
 10. 用户明确否定的行为必须写入 forbidden_behaviors，例如“不验证伤害”写入 damage。
+11. 测试环境由预定义夹具负责。environment 可设置 fixture_id（minimal_world、inventory_component、gameplay_map、network）；地图夹具必须明确 map_directory 和 map_name，来源缺失时保留空值并记录风险，禁止猜测资产路径。需要联机时填写 net_mode=client_server，不能降为单世界。environment.fixture_requirements 可将纯环境准备的 ARRANGE-ID 映射到 world、actor、inventory_component、experience、controlled_character；武器装备、弹药、生命值等业务状态必须保留独立准备步骤，不可混入纯环境绑定。
 
 输出 JSON 字段：
 {
@@ -35,6 +36,7 @@ SYSTEM_PROMPT = """你是 LyraTestAgent 的测试规格规划器，负责把自�
   "assert": ["..."],
   "source_dependencies": ["..."],
   "execution_mode": "编辑器自动化",
+  "environment": {"fixture_id": "", "map_directory": "", "map_name": "", "net_mode": "standalone", "fixture_requirements": {}},
   "risk": ["..."],
   "forbidden_behaviors": ["damage"],
   "similar_tests": ["测试名称：简短说明"],

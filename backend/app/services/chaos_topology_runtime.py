@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 import socket
-import subprocess
+from app.services.device_access import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable
 
 from app.config import UnrealProjectConfig
-from app.runtime_network import configured_backend_port, replay_bridge_ws_url
+from app.runtime_network import configured_replay_bridge_port, replay_bridge_ws_url
 from app.services.adb import AdbService
 from app.services.chaos import ChaosPlan, ChaosRole
 from app.services.execution_queue import ExecutionContext
@@ -108,7 +108,7 @@ class ChaosTopologyRuntime:
         self.port_reserver = port_reserver
         self.gateway_factory = gateway_factory
         self.android_server_address = android_server_address or self._android_server_address
-        self.backend_port = configured_backend_port()
+        self.backend_port = configured_replay_bridge_port()
         self.bridge_ws_url = replay_bridge_ws_url()
 
     def prepare(

@@ -9,7 +9,7 @@ import re
 import shutil
 import socket
 import statistics
-import subprocess
+from app.services.device_access import subprocess
 import threading
 import time
 import uuid
@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 from PIL import Image, ImageChops, ImageStat
 
 from app.config import UnrealProjectConfig, get_unreal_project_config
-from app.runtime_network import configured_backend_port, replay_bridge_ws_url
+from app.runtime_network import configured_replay_bridge_port, replay_bridge_ws_url
 from app.services.adb import AdbService
 from app.services.recording_actions import (
     InputActionCompiler,
@@ -185,13 +185,36 @@ class InputRecordingService:
         self._lock = threading.Lock()
         self.action_compiler = InputActionCompiler()
         self.replay_bridge_hub = replay_bridge_hub
-        self.backend_port = configured_backend_port()
+        self.backend_port = configured_replay_bridge_port()
         self.replay_bridge_ws_url = replay_bridge_ws_url()
         self.bridge_compiler = ReplayBridgeSequenceCompiler()
         self.evidence = ReplayEvidenceRecorder(
             evidence_root or Path(__file__).resolve().parents[3] / "data" / "replay_runs"
         )
         self._evidence_dirs: dict[str, Path] = {}
+
+    def shutdown(self):
+        with self._lock:
+            sessions = list(self._sessions.values())
+        for session in sessions:
+            session.stop_event.set()
+        for session in sessions:
+            if session.thread:
+                session.thread.join(timeout=3)
+            self._stop_owned_processes(session)
+            if session.status == "recording":
+                session.status = "interrupted"
+
+    @staticmethod
+    def _stop_owned_processes(session):
+        for process in (session.process, session.server_process):
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
 
     def start(self, payload: RecordingStartCreate) -> dict:
         session_id = str(uuid.uuid4())
@@ -239,7 +262,11 @@ class InputRecordingService:
         return self._session_view(session)
 
     def stop(self, session_id: str, payload: RecordingStopCreate) -> dict:
-        session = self._get_session(session_id)
+        try:
+            session = self._get_session(session_id)
+        except KeyError:
+            data = self.get_recording(session_id)
+            return self._saved_recording_view(data, self.recording_path(session_id))
         if session.status != "recording":
             return self._session_view(session)
         if payload.name:
@@ -249,22 +276,18 @@ class InputRecordingService:
         session.stop_event.set()
         if session.thread:
             session.thread.join(timeout=3)
+            if session.thread.is_alive():
+                raise ValueError("Recording capture is still stopping; retry after it exits")
         if session.profile == "lyra_gameplay" and not session.native_recording_started:
-            if session.process and session.process.poll() is None:
-                session.process.terminate()
-            if session.server_process and session.server_process.poll() is None:
-                session.server_process.terminate()
+            self._stop_owned_processes(session)
             session.status = "failed"
             detail = session.native_error or "server, pawn, and game-native recorder were not ready"
             raise ValueError(f"Recording was not ready and was not saved: {detail}")
         if session.profile == "lyra_gameplay" and session.actual_bot_count is None:
-            if session.process and session.process.poll() is None:
-                session.process.terminate()
-            if session.server_process and session.server_process.poll() is None:
-                session.server_process.terminate()
+            self._stop_owned_processes(session)
             session.status = "failed"
             raise ValueError("Recording environment did not report the actual bot count and was not saved")
-        if session.native_recording_started and self.replay_bridge_hub:
+        if session.native_recording_started and self.replay_bridge_hub and session.native_sequence is None:
             try:
                 self.replay_bridge_hub.send(session.native_device_id, {"action": "stop_record"})
                 native_event = self.replay_bridge_hub.wait_for_event(
@@ -273,10 +296,7 @@ class InputRecordingService:
                 session.native_sequence = json.loads(native_event["sequence_json"])
             except Exception as exc:
                 session.native_error = str(exc)
-        if session.process and session.process.poll() is None:
-            session.process.terminate()
-        if session.server_process and session.server_process.poll() is None:
-            session.server_process.terminate()
+        self._stop_owned_processes(session)
         path = self.recording_path(session.id)
         profile_config = self.action_compiler.load_profile(session.profile)
         actions, conversion_warnings = self.action_compiler.compile_with_diagnostics(session.events, session.profile)
@@ -303,7 +323,6 @@ class InputRecordingService:
         if not actions:
             session.status = "failed"
             raise ValueError("Recording contains no executable gameplay actions and was not saved")
-        session.status = "saved"
         data = RecordingDocument(
             schema_version=4 if state_track else 3,
             id=session.id,
@@ -333,11 +352,16 @@ class InputRecordingService:
             conversion_warnings=conversion_warnings,
         ).model_dump(mode="json")
         self._atomic_write_recording(path, data)
+        session.status = "saved"
         view = self._session_view(session)
         view["action_count"] = len(actions)
         view["state_sample_count"] = len(state_track)
         view["path"] = str(path)
         view["case_id"] = self.case_id(session.id)
+        # Saved history lives on disk. Do not retain every raw event and native
+        # sequence, or recompile those arrays on every subsequent status poll.
+        with self._lock:
+            self._sessions.pop(session.id, None)
         return view
 
     def status(self) -> list[dict]:

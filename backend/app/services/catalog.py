@@ -213,6 +213,7 @@ class TestCatalogService:
         artifact_root: Path | None = None,
         visual_inspection_service: Any | None = None,
         terminal_result_sink: Any | None = None,
+        initialize_catalog: bool = True,
     ) -> None:
         self.adb_service = adb_service
         self.config = get_unreal_project_config()
@@ -232,16 +233,17 @@ class TestCatalogService:
         self.performance_ingest = PerformanceIngestStore(self.database)
         self.performance_baselines = PerformanceBaselineStore(self.database)
         self.performance_diagnosis = PerformanceDiagnosisService()
-        self._seed_categories()
-        self._migrate_functional_cases_to_cqtest()
-        self._classify_existing_cases()
-        self._seed_cases()
-        self._normalize_native_cqtest_registration_paths()
-        self._normalize_seed_cqtest_run_filters()
-        self._ensure_execution_configs_for_existing_cases()
-        self._normalize_execution_config_names()
-        self._normalize_minimal_world_execution_configs()
-        self._normalize_windows_server_execution_configs()
+        if initialize_catalog:
+            self._seed_categories()
+            self._migrate_functional_cases_to_cqtest()
+            self._classify_existing_cases()
+            self._seed_cases()
+            self._normalize_native_cqtest_registration_paths()
+            self._normalize_seed_cqtest_run_filters()
+            self._ensure_execution_configs_for_existing_cases()
+            self._normalize_execution_config_names()
+            self._normalize_minimal_world_execution_configs()
+            self._normalize_windows_server_execution_configs()
         if not self.job_queue:
             self._mark_stale_runs_failed()
 
@@ -3283,6 +3285,7 @@ class TestCatalogService:
         ingested_samples = self.performance_ingest.samples_for_session(
             run_id,
             wait_for_final_seconds=3.0 if expects_stream else 0.0,
+            include_worker_samples=False,  # Local samples below are the same worker observations.
         )
         if ingested_samples:
             # The action-window stream is the authoritative high-frequency source.

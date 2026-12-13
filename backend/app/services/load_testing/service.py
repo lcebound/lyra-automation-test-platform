@@ -955,7 +955,7 @@ class LoadTestingService:
         for row in rows:
             job_id = str(row.get("job_id") or "")
             job = self.queue.get(job_id) if job_id else None
-            if job is None or job["status"] in {"queued", "running"}:
+            if job is None or job["status"] in {"queued", "dispatch_pending", "running", "recovering"}:
                 continue
             if job["status"] == "canceled":
                 status = "canceled"

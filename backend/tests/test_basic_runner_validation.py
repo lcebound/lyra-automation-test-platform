@@ -8,9 +8,35 @@ from unittest.mock import Mock, patch
 
 from app.services.adb import AdbService
 from app.services.runner import RunCreate, TestRunner as BasicTestRunner
+from app.services.execution_queue import ExecutionCancelled
 
 
 class BasicRunnerValidationTests(unittest.TestCase):
+    def test_wait_can_be_canceled_without_waiting_for_its_full_duration(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            case_file = Path(temp_dir) / "wait.yaml"
+            case_file.write_text("steps:\n  - action: wait\n    seconds: 3600\n", encoding="utf-8")
+            runner = BasicTestRunner(AdbService(allow_demo=True))
+            request = RunCreate(name="cancel-wait", device_id="demo-wait", case_file=str(case_file))
+            run = runner._restore(dict(id="wait-run", name=request.name, package_name=request.package_name,
+                map_name=request.map_name, device_id=request.device_id, target_platform="android",
+                status="queued", created_at="2026-01-01T00:00:00+00:00", steps=[], logs=[], performance=[]),
+                recover_interrupted=False)
+            context = Mock()
+            context.raise_if_cancelled.side_effect = [None, ExecutionCancelled("canceled during wait")]
+            with self.assertRaises(ExecutionCancelled):
+                runner._execute(run, request, context)
+            self.assertEqual(run.status, "canceled")
+
+    def test_wait_rejects_unbounded_or_invalid_duration(self):
+        for seconds in ("-1", "86401", ".nan", ".inf"):
+            with self.subTest(seconds=seconds), tempfile.TemporaryDirectory() as temp_dir:
+                case_file = Path(temp_dir) / "wait.yaml"
+                case_file.write_text(f"steps:\n  - action: wait\n    seconds: {seconds}\n", encoding="utf-8")
+                runner = BasicTestRunner(AdbService(allow_demo=True))
+                result = runner.create_run(RunCreate(name="invalid-wait", device_id="demo-wait", case_file=str(case_file)))
+                self.assertEqual(result["status"], "failed")
+
     def test_unknown_action_fails_instead_of_being_reported_as_passed(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             case_file = Path(temp_dir) / "invalid.yaml"

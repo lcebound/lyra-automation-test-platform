@@ -241,6 +241,15 @@ class IntegrationRunFacade:
         self, external_run_id: str, project_id: str, principal: IntegrationPrincipal
     ) -> dict[str, Any]:
         mapping = self._get_mapping(external_run_id, project_id, principal, allow_platform_read=True)
+        if mapping["native_kind"] == "chaos_run":
+            with self.database.connect() as conn:
+                row = conn.execute(
+                    "SELECT result FROM integration_result_snapshots WHERE external_run_id=? ORDER BY revision DESC LIMIT 1",
+                    (external_run_id,),
+                ).fetchone()
+            if row is None:
+                raise IntegrationError("NOT_FOUND", "Chaos terminal snapshot is unavailable", status_code=404)
+            return json.loads(str(row["result"]))
         if str(mapping["native_kind"]).startswith("pending_"):
             return self._pending_result(mapping)
         native_run = self._native_get(mapping)

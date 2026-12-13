@@ -1,0 +1,230 @@
+{
+  "scope": "Author-written challenge queries frozen before observing new retrieval outputs; not independent or blind evaluation. Multiple references where known. Negatives require abstention in both corpora.",
+  "cases": [
+    {
+      "id": "jump-en",
+      "split": "challenge",
+      "query": "Make the player leap into the air and eventually touch down again",
+      "relevant_methods": [
+        "Player_JumpLeavesGroundAndLands"
+      ],
+      "relevant_symbols": [
+        "ALyraCharacter",
+        "ULyraCharacterMovementComponent"
+      ]
+    },
+    {
+      "id": "crouch-en",
+      "split": "challenge",
+      "query": "Lower the character's capsule then return to the standing posture",
+      "relevant_methods": [
+        "Player_CrouchAndStandTransitions"
+      ],
+      "relevant_symbols": [
+        "ALyraCharacter",
+        "ULyraHeroComponent"
+      ]
+    },
+    {
+      "id": "consume-en",
+      "split": "challenge",
+      "query": "Consume exactly two inventory items from five without removing the other three",
+      "relevant_methods": [
+        "ExactConsume_RemovesRequestedNumberOnly"
+      ],
+      "relevant_symbols": [
+        "ULyraInventoryManagerComponent"
+      ]
+    },
+    {
+      "id": "reload-en",
+      "split": "challenge",
+      "query": "Manually reload a partially empty magazine and check spare ammunition is transferred before firing again",
+      "relevant_methods": [
+        "PartialMagazine_ManualReloadTransfersSpareAmmoAndRestoresFire"
+      ],
+      "relevant_symbols": [
+        "ULyraInventoryItemInstance"
+      ]
+    },
+    {
+      "id": "respawn-en",
+      "split": "challenge",
+      "query": "Shoot a remote opponent until death and verify a new controllable pawn spawns",
+      "relevant_methods": [
+        "B_Test_RealFire_KillsAndRespawnsRemoteClient"
+      ],
+      "relevant_symbols": [
+        "ULyraHealthComponent",
+        "ALyraGameMode"
+      ]
+    },
+    {
+      "id": "friendly-en",
+      "split": "challenge",
+      "query": "Firing a real weapon at a teammate must leave their health unchanged",
+      "relevant_methods": [
+        "B_Test_RealFire_DoesNotDamageFriendlyClient",
+        "CanCauseDamage_EnforcesSelfAndFriendlyFireRules"
+      ],
+      "relevant_symbols": [
+        "ULyraTeamSubsystem"
+      ]
+    },
+    {
+      "id": "heal-en",
+      "split": "challenge",
+      "query": "An injured player walks onto the healing pickup and recovers health",
+      "relevant_methods": [
+        "PlayerMissingHealth_OnHealSpawner_RestoresHealth"
+      ],
+      "relevant_symbols": [
+        "ULyraHealthComponent",
+        "ULyraHealthSet"
+      ]
+    },
+    {
+      "id": "tag-en",
+      "split": "challenge",
+      "query": "Add stacks to a gameplay tag then remove some and check the remaining stack count",
+      "relevant_methods": [
+        "Lyra.Basic.Unit.GameplayTagStack.Mutations"
+      ],
+      "relevant_symbols": [
+        "FGameplayTagStackContainer"
+      ]
+    },
+    {
+      "id": "slot-en",
+      "split": "challenge",
+      "query": "Reject negative or out of range quick bar slot indices without crashing",
+      "relevant_methods": [
+        "Lyra.Basic.MinimalWorld.QuickBar.ValidatesSlots"
+      ],
+      "relevant_symbols": [
+        "ULyraQuickBarComponent"
+      ]
+    },
+    {
+      "id": "camera-en",
+      "split": "challenge",
+      "query": "Interpolate yaw across the 360 degree boundary by the shortest arc",
+      "relevant_methods": [
+        "Lyra.Basic.Unit.CameraModeView.UsesShortestRotationPath"
+      ],
+      "relevant_symbols": [
+        "FLyraCameraModeView"
+      ]
+    },
+    {
+      "id": "autorreload-cn",
+      "split": "challenge",
+      "query": "把弹匣打空，再按扳机应自动装填并恢复射击",
+      "relevant_methods": [
+        "EmptyMagazine_FireTriggersAutoReloadAndRestoresFire"
+      ],
+      "relevant_symbols": [
+        "ULyraInventoryItemInstance"
+      ]
+    },
+    {
+      "id": "repeat-crouch-cn",
+      "split": "challenge",
+      "query": "让角色反复下蹲五轮，检查每次都能恢复站姿",
+      "relevant_methods": [
+        "B_Test_RepeatedCrouchFiveTimes",
+        "Player_CrouchAndStandTransitions"
+      ],
+      "relevant_symbols": [
+        "ALyraCharacter"
+      ]
+    },
+    {
+      "id": "death-order-cn",
+      "split": "challenge",
+      "query": "死亡状态必须依次从存活进入濒死再进入已死亡，不能倒退",
+      "relevant_methods": [
+        "StartAndFinishDeath_FollowMonotonicStateTransitions"
+      ],
+      "relevant_symbols": [
+        "ULyraHealthComponent"
+      ]
+    },
+    {
+      "id": "death-idempotent-cn",
+      "split": "challenge",
+      "query": "重复调用死亡开始与结束接口，状态应保持幂等",
+      "relevant_methods": [
+        "RepeatedDeathCalls_AreIdempotent"
+      ],
+      "relevant_symbols": [
+        "ULyraHealthComponent"
+      ]
+    },
+    {
+      "id": "null-item-cn",
+      "split": "challenge",
+      "query": "给库存传入空的物品定义，不应创建条目",
+      "relevant_methods": [
+        "NullDefinition_DoesNotCreateAnItem"
+      ],
+      "relevant_symbols": [
+        "ULyraInventoryManagerComponent"
+      ]
+    },
+    {
+      "id": "protection-cn",
+      "split": "challenge",
+      "query": "角色刚重生时免疫射击，保护期结束后才扣血",
+      "relevant_methods": [
+        "B_Test_RespawnProtection_BlocksThenAllowsRealFireDamage"
+      ],
+      "relevant_symbols": [
+        "ULyraHealthComponent"
+      ]
+    },
+    {
+      "id": "negative-weather",
+      "split": "negative",
+      "query": "验证天气系统的昼夜月相与降雨概率",
+      "relevant_methods": [],
+      "relevant_symbols": []
+    },
+    {
+      "id": "negative-payment",
+      "split": "negative",
+      "query": "信用卡支付失败后退款到账并核对银行流水",
+      "relevant_methods": [],
+      "relevant_symbols": []
+    },
+    {
+      "id": "negative-cooking",
+      "split": "negative",
+      "query": "番茄炒鸡蛋的烹饪时间和盐分比例",
+      "relevant_methods": [],
+      "relevant_symbols": []
+    },
+    {
+      "id": "negative-database",
+      "split": "negative",
+      "query": "检查数据库主从复制延迟和事务死锁回滚",
+      "relevant_methods": [],
+      "relevant_symbols": []
+    },
+    {
+      "id": "negative-empty",
+      "split": "negative",
+      "query": "",
+      "relevant_methods": [],
+      "relevant_symbols": []
+    },
+    {
+      "id": "negative-gibberish",
+      "split": "negative",
+      "query": "zxqvbn987654321",
+      "relevant_methods": [],
+      "relevant_symbols": []
+    }
+  ],
+  "source_label_scope": "Manual related-owner judgments, not exhaustive API binding or full implementation evidence; added during development."
+}

@@ -16,17 +16,11 @@ def build_testspec_context(
         str(key)
         for test in similar_tests
         for key in (
-            test.get("retrieval", {}).get("matched_semantics", [])
-            if isinstance(test.get("retrieval"), dict)
-            else []
+            test.get("retrieval", {}).get("matched_semantics", []) if isinstance(test.get("retrieval"), dict) else []
         )
     }
     requested_semantics = set(intent.keys)
-    evidence_mode = (
-        "reference_and_source"
-        if similar_tests
-        else "source_only"
-    )
+    evidence_mode = "reference_and_source" if similar_tests else "source_only"
     return {
         "user_request": user_request,
         "evidence_mode": evidence_mode,
@@ -42,15 +36,17 @@ def build_testspec_context(
             "concurrent_groups": [list(group) for group in intent.concurrent_groups],
             "action_graph": intent.action_graph(),
             "retrieval_coverage": {
+                "intent_recognized": bool(requested_semantics),
                 "requested_capabilities": sorted(requested_semantics),
                 "matched_capabilities": sorted(requested_semantics & retrieved_semantics),
                 "missing_capabilities": sorted(requested_semantics - retrieved_semantics),
-                "complete": requested_semantics <= retrieved_semantics,
+                "complete": bool(requested_semantics) and requested_semantics <= retrieved_semantics,
             },
         },
         "similar_tests": [_compact_test(test) for test in similar_tests[:8]],
-        "related_sources": [_compact_source(source) for source in related_sources[:12]],
+        "related_sources": [_compact_source(source, user_request) for source in related_sources[:12]],
         "generation_rules": [
+            "检索得分只是排序信号，不是正确率。参考中额外动作只能作为局部片段参考，不得加入用户未要求的行为；生成仍须通过 ImplementationSpec。",
             "必须覆盖用户请求里的每个动作、数量、并发关系和期望行为。",
             "不要把开火自动解释成造成伤害；只有用户明确要求伤害、扣血、生命值下降时才写伤害断言。",
             "复杂动作可以先生成可审查 TestSpec，并在 risk/notes 里说明断言不确定性，不要直接失败。",
@@ -83,10 +79,19 @@ def _compact_test(test: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _compact_source(source: dict[str, Any]) -> dict[str, Any]:
+def _compact_source(source: dict[str, Any], query: str = "") -> dict[str, Any]:
     functions = source.get("functions") or []
     if not isinstance(functions, list):
         functions = []
+    from LyraTestAgent.tools.domain_terms import expand_query
+    from LyraTestAgent.tools.test_retriever import _token_list
+
+    terms = set(_token_list(expand_query(query)))
+    details = [item for item in source.get("function_details") or [] if isinstance(item, dict)]
+    by_name = {item.get("name"): item for item in details}
+    functions = sorted(functions, key=lambda name: -len(terms & set(_token_list(
+        str(name) + " " + " ".join(by_name.get(name, {}).get("declarations") or [])
+    ))))[:18]
     return {
         "symbol": source.get("symbol") or "",
         "type": source.get("type") or "",
@@ -94,7 +99,11 @@ def _compact_source(source: dict[str, Any]) -> dict[str, Any]:
         "parent": source.get("parent") or "",
         "header": source.get("header") or "",
         "source": source.get("source") or "",
-        "functions": functions[:18],
+        "functions": functions,
+        "function_details": [by_name[name] for name in functions[:8] if name in by_name],
+        "callable_functions": [name for name in functions if name in source.get("callable_functions", [])],
+        "source_revision": source.get("source_revision") or "",
+        "usage_notes": source.get("usage_notes") or [],
         "keywords": source.get("keywords") or [],
         "retrieval": source.get("retrieval") if isinstance(source.get("retrieval"), dict) else {},
     }

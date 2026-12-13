@@ -94,6 +94,8 @@ class TriggerPolicy:
                     "attempt": result.get("attempt"),
                 }
             if facts is not None:
+                if result.get("native_reference"):
+                    facts = {**facts, "native_reference": result["native_reference"]}
                 findings.append(self._finding(result, run, rule, facts))
         return TriggerDecision(tuple(findings))
 

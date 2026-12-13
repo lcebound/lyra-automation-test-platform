@@ -10,16 +10,20 @@ from typing import Any, Callable
 
 from app.database import Database
 from app.services.adb import AdbService, AndroidDevice
+from app.services.device_health import DeviceHealthStore, health_guard_sql
+from app.storage.transaction_retry import TransactionRetryTracker, retry_mysql_deadlock
 
 
-class ExecutionNodeRegistry:
+class ExecutionNodeRegistry(TransactionRetryTracker):
     """Durable registry for execution nodes and the Android devices they own."""
 
     def __init__(self, database: Database, *, node_ttl_seconds: int = 45) -> None:
         self.database = database
         self.node_ttl_seconds = max(15, int(node_ttl_seconds))
+        self._initialize_transaction_retries()
         self.database.initialize_schema()
 
+    @retry_mysql_deadlock
     def register(
         self,
         node_id: str,
@@ -29,6 +33,7 @@ class ExecutionNodeRegistry:
         labels: dict[str, Any] | None = None,
         capabilities: dict[str, Any] | None = None,
         max_concurrency: int = 1,
+        device_monitor_required: bool = False,
     ) -> dict[str, Any]:
         if not node_id.strip():
             raise ValueError("Execution node id is required")
@@ -37,9 +42,18 @@ class ExecutionNodeRegistry:
         resolved_hostname = hostname or socket.gethostname()
         with self.database.connect() as conn:
             existing = conn.execute(
-                "SELECT hostname, status, expires_at FROM worker_nodes WHERE id = ?",
+                "SELECT hostname, status, expires_at, capabilities FROM worker_nodes WHERE id = ?",
                 (node_id,),
             ).fetchone()
+            if existing and existing["hostname"] != resolved_hostname:
+                attached = conn.execute("SELECT id FROM devices WHERE owner_node_id = ? LIMIT 1", (node_id,)).fetchone()
+                if attached is not None:
+                    raise RuntimeError("A Windows node id with owned devices cannot be reused on another host; transfer the devices to a new node id")
+            if existing and existing["status"] in {"ready", "draining"} and str(existing["expires_at"]) >= now:
+                previous_instance = json.loads(existing["capabilities"] or "{}").get("agent_instance")
+                requested_instance = (capabilities or {}).get("agent_instance")
+                if previous_instance and requested_instance and previous_instance != requested_instance:
+                    raise RuntimeError("Another node agent instance is still active")
             if (
                 existing
                 and existing["hostname"] != resolved_hostname
@@ -53,8 +67,8 @@ class ExecutionNodeRegistry:
                 """
                 INSERT INTO worker_nodes (
                   id, hostname, region, labels, capabilities, status,
-                  max_concurrency, active_jobs, started_at, heartbeat_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, 'ready', ?, 0, ?, ?, ?)
+                  max_concurrency, active_jobs, started_at, heartbeat_at, expires_at, device_monitor_required
+                ) VALUES (?, ?, ?, ?, ?, 'ready', ?, 0, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                   hostname=excluded.hostname,
                   region=excluded.region,
@@ -66,7 +80,8 @@ class ExecutionNodeRegistry:
                   END,
                   max_concurrency=excluded.max_concurrency,
                   heartbeat_at=excluded.heartbeat_at,
-                  expires_at=excluded.expires_at
+                  expires_at=excluded.expires_at,
+                  device_monitor_required=excluded.device_monitor_required
                 """,
                 (
                     node_id,
@@ -78,6 +93,7 @@ class ExecutionNodeRegistry:
                     now,
                     now,
                     expires_at,
+                    int(device_monitor_required),
                 ),
             )
             conn.execute(
@@ -85,7 +101,7 @@ class ExecutionNodeRegistry:
                 UPDATE worker_nodes
                 SET active_jobs = (
                   SELECT COUNT(*) FROM execution_jobs
-                  WHERE status = 'running' AND assigned_node_id = ?
+                  WHERE status IN ('dispatch_pending', 'running', 'recovering') AND assigned_node_id = ?
                 )
                 WHERE id = ?
                 """,
@@ -108,6 +124,7 @@ class ExecutionNodeRegistry:
             return None
         return self.get(node_id)
 
+    @retry_mysql_deadlock
     def heartbeat(self, node_id: str, *, active_jobs: int = 0, status: str = "ready") -> bool:
         now = self._now()
         with self.database.connect() as conn:
@@ -121,11 +138,15 @@ class ExecutionNodeRegistry:
             )
         return updated.rowcount == 1
 
+    @retry_mysql_deadlock
     def sync_android_devices(self, node_id: str, devices: list[AndroidDevice]) -> int:
         now = self._now()
         seen: set[str] = set()
         with self.database.connect() as conn:
             for device in devices:
+                owner = conn.execute("SELECT owner_node_id FROM devices WHERE id = ?", (device.id,)).fetchone()
+                if owner is not None and owner["owner_node_id"] not in {"", node_id}:
+                    continue
                 seen.add(device.id)
                 capabilities = {
                     "platform": "android",
@@ -140,18 +161,18 @@ class ExecutionNodeRegistry:
                       last_seen_at, updated_at
                     ) VALUES (?, ?, ?, ?, ?, ?, '{}', ?, 'healthy', ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
-                      model=excluded.model,
-                      android_version=excluded.android_version,
-                      state=excluded.state,
-                      source=excluded.source,
-                      owner_node_id=excluded.owner_node_id,
-                      capabilities=excluded.capabilities,
+                      model=CASE WHEN owner_node_id IN ('', excluded.owner_node_id) THEN excluded.model ELSE model END,
+                      android_version=CASE WHEN owner_node_id IN ('', excluded.owner_node_id) THEN excluded.android_version ELSE android_version END,
+                      state=CASE WHEN owner_node_id IN ('', excluded.owner_node_id) THEN excluded.state ELSE state END,
+                      source=CASE WHEN owner_node_id IN ('', excluded.owner_node_id) THEN excluded.source ELSE source END,
+                      capabilities=CASE WHEN owner_node_id IN ('', excluded.owner_node_id) THEN excluded.capabilities ELSE capabilities END,
                       schedulable=CASE
-                        WHEN health_status = 'healthy' THEN excluded.schedulable
-                        ELSE 0
+                        WHEN owner_node_id NOT IN ('', excluded.owner_node_id) THEN schedulable
+                        WHEN health_status = 'healthy' THEN excluded.schedulable ELSE 0
                       END,
-                      last_seen_at=excluded.last_seen_at,
-                      updated_at=excluded.updated_at
+                      last_seen_at=CASE WHEN owner_node_id IN ('', excluded.owner_node_id) THEN excluded.last_seen_at ELSE last_seen_at END,
+                      updated_at=CASE WHEN owner_node_id IN ('', excluded.owner_node_id) THEN excluded.updated_at ELSE updated_at END,
+                      owner_node_id=CASE WHEN owner_node_id = '' THEN excluded.owner_node_id ELSE owner_node_id END
                     """,
                     (
                         device.id,
@@ -166,14 +187,29 @@ class ExecutionNodeRegistry:
                         now,
                     ),
                 )
-                conn.execute(
-                    """
-                    UPDATE execution_jobs
-                    SET assigned_node_id = ?, scheduler_reason = ?, updated_at = ?
-                    WHERE status = 'queued' AND target_id = ?
-                    """,
-                    (node_id, f"device {device.id} discovered on node {node_id}", now, f"android:{device.id}"),
-                )
+                actual = conn.execute("SELECT owner_node_id FROM devices WHERE id = ?", (device.id,)).fetchone()
+                if actual["owner_node_id"] != node_id:
+                    seen.discard(device.id)
+                    continue
+                transfer = conn.execute("SELECT status FROM device_ownership_transfers WHERE device_id = ? AND destination_node_id = ?", (device.id, node_id)).fetchone()
+                if transfer and transfer["status"] == "awaiting_attachment" and device.state == "device":
+                    conn.execute("UPDATE device_ownership_transfers SET status = 'completed', updated_at = ? WHERE device_id = ?", (now, device.id))
+                    conn.execute("UPDATE devices SET health_status = 'healthy', schedulable = 1 WHERE id = ?", (device.id,))
+                # A no-op UPDATE can still lock queued jobs in InnoDB. Discover
+                # changed assignments with a nonlocking read, then update by PK.
+                pending = conn.execute(
+                    """SELECT id FROM execution_jobs
+                       WHERE status = 'queued' AND target_id = ? AND assigned_node_id <> ?
+                       ORDER BY id""",
+                    (f"android:{device.id}", node_id),
+                ).fetchall()
+                for job in pending:
+                    conn.execute(
+                        """UPDATE execution_jobs
+                           SET assigned_node_id = ?, scheduler_reason = ?, updated_at = ?
+                           WHERE id = ? AND status = 'queued' AND assigned_node_id <> ?""",
+                        (node_id, f"device {device.id} discovered on node {node_id}", now, job["id"], node_id),
+                    )
 
             rows = conn.execute(
                 "SELECT id FROM devices WHERE owner_node_id = ? AND source = 'adb'",
@@ -190,6 +226,49 @@ class ExecutionNodeRegistry:
                         (now, row["id"], node_id),
                     )
         return len(seen)
+
+    @retry_mysql_deadlock
+    def request_device_transfer(self, device_id: str, destination_node_id: str):
+        now = self._now()
+        with self.database.connect() as conn:
+            lock = " FOR UPDATE" if conn.dialect == "mysql" else ""
+            device = conn.execute(f"SELECT * FROM devices WHERE id = ?{lock}", (device_id,)).fetchone()
+            destination = conn.execute("SELECT id FROM worker_nodes WHERE id = ?", (destination_node_id,)).fetchone()
+            if device is None or destination is None:
+                raise ValueError("Device and destination Windows node must be registered")
+            if device["owner_node_id"] == destination_node_id:
+                raise ValueError("Device already belongs to the destination node")
+            previous = conn.execute("SELECT status FROM device_ownership_transfers WHERE device_id = ?", (device_id,)).fetchone()
+            if previous and previous["status"] not in {"completed"}:
+                raise ValueError("A device ownership transfer is already in progress")
+            conn.execute("""INSERT INTO device_ownership_transfers
+                (device_id, source_node_id, destination_node_id, status, created_at, updated_at)
+                VALUES (?, ?, ?, 'requested', ?, ?) ON CONFLICT(device_id) DO UPDATE SET
+                source_node_id=excluded.source_node_id, destination_node_id=excluded.destination_node_id,
+                status='requested', created_at=excluded.created_at, updated_at=excluded.updated_at""",
+                (device_id, device["owner_node_id"], destination_node_id, now, now))
+            conn.execute("UPDATE devices SET schedulable = 0, health_status = 'maintenance' WHERE id = ?", (device_id,))
+            return {"device_id": device_id, "source_node_id": device["owner_node_id"],
+                    "destination_node_id": destination_node_id, "status": "requested"}
+
+    @retry_mysql_deadlock
+    def release_transferred_device(self, device_id: str, source_node_id: str):
+        """Owning node calls under its device mutex after stopping its device worker."""
+        with self.database.connect() as conn:
+            lock = " FOR UPDATE" if conn.dialect == "mysql" else ""
+            transfer = conn.execute(f"SELECT * FROM device_ownership_transfers WHERE device_id = ?{lock}", (device_id,)).fetchone()
+            if transfer is None or transfer["status"] != "requested" or transfer["source_node_id"] != source_node_id:
+                return False
+            claim = conn.execute("SELECT job_id FROM execution_resource_claims WHERE target_id = ?", (f"android:{device_id}",)).fetchone()
+            dirty = conn.execute("SELECT job_id FROM execution_device_sessions WHERE device_id = ? AND cleaned = 0", (device_id,)).fetchone()
+            if claim is not None or dirty is not None:
+                return False
+            changed = conn.execute("UPDATE devices SET owner_node_id = ?, state = 'offline', schedulable = 0 WHERE id = ? AND owner_node_id = ?",
+                                   (transfer["destination_node_id"], device_id, source_node_id))
+            if changed.rowcount != 1:
+                return False
+            conn.execute("UPDATE device_ownership_transfers SET status = 'awaiting_attachment', updated_at = ? WHERE device_id = ?", (self._now(), device_id))
+            return True
 
     def mark_stale(self) -> int:
         now = self._now()
@@ -231,7 +310,7 @@ class ExecutionNodeRegistry:
         self.mark_stale()
         with self.database.connect() as conn:
             rows = conn.execute("SELECT * FROM devices ORDER BY owner_node_id, id").fetchall()
-        return [self._decode_device(row) for row in rows]
+        return DeviceHealthStore(self.database).decorate([self._decode_device(row) for row in rows])
 
     def update_device_scheduling(
         self,
@@ -261,6 +340,10 @@ class ExecutionNodeRegistry:
         fields.append("updated_at = ?")
         params.extend([self._now(), device_id])
         with self.database.connect() as conn:
+            if schedulable is True or health_status == "healthy":
+                transfer = conn.execute("SELECT device_id FROM device_ownership_transfers WHERE device_id = ? AND status <> 'completed'", (device_id,)).fetchone()
+                if transfer:
+                    raise ValueError("Device ownership transfer must finish before enabling scheduling")
             updated = conn.execute(
                 f"UPDATE devices SET {', '.join(fields)} WHERE id = ?", params
             )
@@ -294,7 +377,7 @@ class ExecutionNodeRegistry:
     def get_device(self, device_id: str) -> dict[str, Any] | None:
         with self.database.connect() as conn:
             row = conn.execute("SELECT * FROM devices WHERE id = ?", (device_id,)).fetchone()
-        return self._decode_device(row) if row else None
+        return DeviceHealthStore(self.database).decorate([self._decode_device(row)])[0] if row else None
 
     def select_device(self, selector: dict[str, Any] | None = None) -> dict[str, Any]:
         self.mark_stale()
@@ -304,14 +387,15 @@ class ExecutionNodeRegistry:
         required_capabilities = selector.get("capabilities") or {}
         with self.database.connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT d.*, n.region AS node_region, n.status AS node_status
                 FROM devices AS d
                 INNER JOIN worker_nodes AS n ON n.id = d.owner_node_id
                 WHERE d.state = 'device' AND d.schedulable = 1
                   AND d.health_status = 'healthy' AND n.status = 'ready'
+                  AND {health_guard_sql('d')}
                 ORDER BY d.id
-                """
+                """, (self._now(), self._now())
             ).fetchall()
             occupied = {
                 str(row["target_id"])
@@ -398,6 +482,7 @@ class ExecutionNodeMonitor:
         max_concurrency: int,
         artifact_root: Path | None = None,
         interval_seconds: float = 10.0,
+        extra_capabilities: dict | None = None,
     ) -> None:
         self.registry = registry
         self.adb = adb
@@ -405,19 +490,29 @@ class ExecutionNodeMonitor:
         self.max_concurrency = max(1, int(max_concurrency))
         self.artifact_root = artifact_root.resolve() if artifact_root else None
         self.interval_seconds = max(2.0, float(interval_seconds))
+        self.extra_capabilities = extra_capabilities or {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._device_monitor = None
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
         self.refresh()
+        if os.getenv("LYRA_DEVICE_MONITOR", "process").strip().lower() == "process" and self.adb.adb_path:
+            from app.services.device_monitor_process import DeviceMonitorProcess
+            self._device_monitor = DeviceMonitorProcess(self.node_id, self.adb.adb_path,
+                (self.artifact_root or Path("data")) / "device_monitor",
+                node_instance=self.extra_capabilities.get("agent_instance", ""))
+            self._device_monitor.start()
         self._thread = threading.Thread(target=self._run, name=f"node-monitor-{self.node_id}", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        if self._device_monitor:
+            self._device_monitor.stop()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=5)
         self.registry.heartbeat(self.node_id, status="offline")
@@ -431,8 +526,10 @@ class ExecutionNodeMonitor:
                 "android": True,
                 "windows": os.name == "nt",
                 "artifact_root": str(self.artifact_root) if self.artifact_root else "",
+                **self.extra_capabilities,
             },
             max_concurrency=self.max_concurrency,
+            device_monitor_required=(os.getenv("LYRA_DEVICE_MONITOR", "process").strip().lower() == "process" and bool(self.adb.adb_path)),
         )
         self.registry.sync_android_devices(self.node_id, self.adb.list_devices())
 

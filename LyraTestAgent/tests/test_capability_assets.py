@@ -35,12 +35,16 @@ class CapabilityAssetTests(unittest.TestCase):
             platform_index.write_text("", encoding="utf-8")
             query = "开火只验证弹药减少，不验证伤害"
             whole_tests = retrieve_similar_tests(query, platform_index, method_index_path=method_index, minimum_confidence=0.01)
-            result = retrieve_capability_assets(query, root, method_index)
+            result = retrieve_capability_assets(query, root, method_index, include_fixtures=True)
             self.assertEqual(whole_tests, [])
             snippets = {item["snippet"] for item in result["candidates"]}
             self.assertIn("FireWeapon();", snippets)
             self.assertIn("ASSERT_THAT(IsTrue(CurrentAmmo < StartingAmmo));", snippets)
             self.assertTrue(any(item["role"] == "fixture" for item in result["candidates"]))
+            standard = retrieve_capability_assets(query, root, method_index)
+            self.assertTrue(standard["candidates"])
+            self.assertNotIn("fixture", {item["role"] for item in standard["candidates"]})
+            self.assertIn("FireWeapon();", {item["snippet"] for item in standard["candidates"]})
             self.assertNotIn("ApplyDamage();", snippets)
             self.assertTrue(all(item["verification_level"] == "source_indexed" for item in result["candidates"]))
             self.assertTrue(all(not item["composition_ready"] for item in result["candidates"]))

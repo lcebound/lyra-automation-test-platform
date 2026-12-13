@@ -84,7 +84,7 @@ coverage.json
 /LyraTestAgent/generated/
 /LyraTestAgent/indexes/
 /LyraTestAgent/artifacts/
-/spec2case-main/database/fixtures/*_artifacts/
+/spec2case-main/
 
 # Keep the README files and runtime prompts; detailed documentation stays local.
 **/docs/
@@ -92,3 +92,37 @@ coverage.json
 *.wav
 *.mp3
 *.mp4
+
+# Local database files, journals, dumps and backups.
+*.sqlite*
+*.db-*
+*.db3
+*.db.*
+*.duckdb*
+*.sql
+*.sql.*
+*.dump
+*.dump.*
+*.ibd
+*.myd
+*.myi
+*.rdb
+*.mdb
+*.accdb
+/backups/
+/mysql-data/
+/mysql_data/
+
+# Workspace notes, benchmark results and screen captures.
+/backend/*.md
+!/backend/README.md
+/scripts/*.md
+!/scripts/README.md
+/LyraTestAgent/*.md
+!/LyraTestAgent/README.md
+!/LyraTestAgent/AGENTS.md
+*.webm
+*.mov
+*.mkv
+*.7z
+*.rar

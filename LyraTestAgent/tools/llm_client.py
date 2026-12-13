@@ -30,10 +30,23 @@ class LlmHttpError(LlmClientError):
         self.status = status
         self.retry_after = retry_after
         self.retryable = status == 429 or 500 <= status < 600
+        self.provider_code = None
+        try:
+            payload = json.loads(detail)
+            error = payload.get("error", {}) if isinstance(payload, dict) else {}
+            code = (error.get("code") or error.get("type")) if isinstance(error, dict) else None
+            if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", code):
+                self.provider_code = code
+        except (ValueError, TypeError):
+            pass
 
 
 class LlmResponseTruncated(LlmClientError):
     pass
+
+
+class LlmResponseTooLarge(LlmClientError):
+    retryable = False
 
 
 class LlmRequestTimeout(LlmClientError):
@@ -62,6 +75,9 @@ _PROVIDER_HOSTS = {
     "openai": {"api.openai.com"},
 }
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+# SSE repeats envelope metadata for each token, including reasoning deltas.
+# Bound wire traffic separately from actual retained content/event buffers.
+_MAX_STREAM_BYTES = 32 * 1024 * 1024
 _LOG = logging.getLogger(__name__)
 
 
@@ -215,17 +231,19 @@ def _set_remaining_timeout(connection: Any, deadline: float, started: float, pha
         connection.sock.settimeout(remaining)
 
 
-def _read_response_chunks(response: Any, connection: Any, deadline: float, started: float, phase: str):
+def _read_response_chunks(response: Any, connection: Any, deadline: float, started: float, phase: str,
+                          max_bytes: int | None = None):
+    limit = _MAX_RESPONSE_BYTES if max_bytes is None else max_bytes
     size = 0
     while True:
         _set_remaining_timeout(connection, deadline, started, phase)
         try:
-            chunk = response.read1(65536) if hasattr(response, "read1") else response.read(_MAX_RESPONSE_BYTES + 1)
+            chunk = response.read1(65536) if hasattr(response, "read1") else response.read(limit + 1)
         except TimeoutError as exc:
             raise LlmRequestTimeout(phase, time.monotonic() - started) from exc
         size += len(chunk)
-        if size > _MAX_RESPONSE_BYTES:
-            raise LlmClientError("LLM 响应超过 4 MiB 限制。")
+        if size > limit:
+            raise LlmResponseTooLarge("LLM response exceeded the wire byte limit.")
         if not chunk:
             return
         yield chunk
@@ -237,12 +255,15 @@ def _read_stream(response: Any, connection: Any, deadline: float, started: float
     """Assemble SSE deltas; no partial JSON is promoted to a completed response."""
     pending = b""
     content: list[str] = []
+    content_bytes = 0
     body: dict[str, Any] = {"choices": []}
     finish_reason = None
-    for chunk in _read_response_chunks(response, connection, deadline, started, "stream_body"):
+    for chunk in _read_response_chunks(response, connection, deadline, started, "stream_body", _MAX_STREAM_BYTES):
         pending += chunk
         while b"\n" in pending:
             line, pending = pending.split(b"\n", 1)
+            if len(line) > _MAX_RESPONSE_BYTES:
+                raise LlmResponseTooLarge("LLM SSE event exceeded the byte limit.")
             line = line.strip()
             if not line.startswith(b"data:"):
                 continue
@@ -266,10 +287,15 @@ def _read_stream(response: Any, connection: Any, deadline: float, started: float
                 if choice.get("index", 0) != 0:
                     continue
                 delta = choice.get("delta") or {}
-                if isinstance(delta.get("content"), str):
+                if isinstance(delta.get("content"), str) and delta["content"]:
+                    content_bytes += len(delta["content"].encode("utf-8"))
+                    if content_bytes > _MAX_RESPONSE_BYTES:
+                        raise LlmResponseTooLarge("LLM assembled content exceeded the byte limit.")
                     content.append(delta["content"])
                 if choice.get("finish_reason"):
                     finish_reason = choice["finish_reason"]
+        if len(pending) > _MAX_RESPONSE_BYTES:
+            raise LlmResponseTooLarge("LLM SSE event exceeded the byte limit.")
     raise LlmResponseTruncated("LLM 流式响应在 [DONE] 之前中断。")
 
 
@@ -359,12 +385,15 @@ def _chat_json(
     if stream:
         payload.update(stream=True, stream_options={"include_usage": True})
     if "enable_thinking" in normalized:
-        if provider := str(normalized.get("provider") or "").strip().lower():
-            if provider not in {"qwen", "compatible"}:
-                raise LlmConfigurationError(f"{provider} 未声明支持 enable_thinking 参数。")
         if not isinstance(normalized["enable_thinking"], bool):
             raise LlmConfigurationError("enable_thinking 必须是布尔值。")
-        payload["enable_thinking"] = normalized["enable_thinking"]
+        provider = str(normalized.get("provider") or "").strip().lower()
+        if provider == "deepseek":
+            payload["thinking"] = {"type": "enabled" if normalized["enable_thinking"] else "disabled"}
+        elif provider in {"qwen", "compatible", ""}:
+            payload["enable_thinking"] = normalized["enable_thinking"]
+        else:
+            raise LlmConfigurationError(f"{provider} 未声明支持 enable_thinking 参数。")
     if "max_tokens" in normalized:
         try:
             max_tokens = int(normalized["max_tokens"])

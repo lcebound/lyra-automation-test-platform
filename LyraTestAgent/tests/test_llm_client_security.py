@@ -11,6 +11,7 @@ from LyraTestAgent.tools.llm_client import (
     LlmConfigurationError,
     LlmHttpError,
     LlmResponseTruncated,
+    LlmResponseTooLarge,
     LlmRequestTimeout,
     _ValidatedLlmEndpoint,
     _post_json,
@@ -27,6 +28,37 @@ PUBLIC_DNS_RESULT = [
 
 
 class LlmClientSecurityTests(unittest.TestCase):
+    def test_reasoning_sse_envelopes_have_separate_bounded_wire_budget(self) -> None:
+        import time
+        reasoning = {"choices": [{"delta": {"reasoning_content": "r" * 150}}]}
+        complete = {"choices": [{"delta": {"content": "{}"}, "finish_reason": "stop"}]}
+        data = (''.join('data: ' + json.dumps(event) + '\n\n' for event in [reasoning] * 10 + [complete])
+                + 'data: [DONE]\n\n').encode()
+        self.assertGreater(len(data), 512)
+        started = time.monotonic()
+        with patch('LyraTestAgent.tools.llm_client._MAX_RESPONSE_BYTES', 512), \
+             patch('LyraTestAgent.tools.llm_client._MAX_STREAM_BYTES', 4096):
+            result = _read_stream(io.BytesIO(data), object(), started + 2, started)
+        self.assertEqual(result['choices'][0]['message']['content'], '{}')
+        self.assertNotIn('reasoning_content', result['choices'][0]['message'])
+
+    def test_stream_still_bounds_assembled_content_event_buffers_and_wire(self) -> None:
+        import time
+        events = [{"choices": [{"delta": {"content": "a" * 200}}]}] * 3
+        streams = [
+            (''.join('data: ' + json.dumps(event) + '\n\n' for event in events).encode(), 4096),
+            (b'data: ' + b'x' * 600, 4096),
+            (b' ' * 5000, 4096),
+        ]
+        for data, wire_limit in streams:
+            started = time.monotonic()
+            with self.subTest(size=len(data)), \
+                 patch('LyraTestAgent.tools.llm_client._MAX_RESPONSE_BYTES', 512), \
+                 patch('LyraTestAgent.tools.llm_client._MAX_STREAM_BYTES', wire_limit), \
+                 self.assertRaises(LlmResponseTooLarge) as raised:
+                _read_stream(io.BytesIO(data), object(), started + 2, started)
+            self.assertFalse(raised.exception.retryable)
+
     def test_stream_provider_error_keeps_code_without_echoing_sensitive_message(self) -> None:
         import time
         started = time.monotonic()
@@ -179,6 +211,27 @@ class LlmClientSecurityTests(unittest.TestCase):
     def test_rate_limit_remains_retryable_but_authentication_does_not(self) -> None:
         self.assertTrue(LlmHttpError(429, "busy", 2).retryable)
         self.assertFalse(LlmHttpError(401, "bad key").retryable)
+
+    def test_deepseek_thinking_uses_native_payload_instead_of_qwen_parameter(self):
+        endpoint = _ValidatedLlmEndpoint("api.deepseek.com", 443, "93.184.216.34", "/chat/completions")
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled), \
+                 patch("LyraTestAgent.tools.llm_client._validate_llm_endpoint", return_value=endpoint), \
+                 patch("LyraTestAgent.tools.llm_client._post_json", return_value={
+                     "choices": [{"finish_reason": "stop", "message": {"content": '{"ok":true}'}}]}) as post:
+                result = chat_json(config={"provider": "deepseek", "base_url": "https://api.deepseek.com", "model": "deepseek-flash",
+                                           "api_key": "unit-test-only", "enable_thinking": enabled}, system_prompt="JSON", user_prompt="JSON")
+                self.assertTrue(result["ok"])
+                payload = post.call_args.args[1]
+                self.assertEqual(payload["thinking"], {"type": "enabled" if enabled else "disabled"})
+                self.assertNotIn("enable_thinking", payload)
+
+    def test_provider_account_errors_keep_safe_machine_readable_code(self):
+        error = LlmHttpError(400, '{"error":{"code":"Arrearage","message":"account unavailable"}}')
+        self.assertEqual(error.provider_code, "Arrearage")
+        self.assertFalse(error.retryable)
+        self.assertIsNone(LlmHttpError(400, '{"error":{"code":"unsafe code with spaces"}}').provider_code)
+        self.assertIsNone(LlmHttpError(400, 'unstructured response').provider_code)
 
     def test_response_observer_receives_usage_even_when_output_is_truncated(self) -> None:
         endpoint = _ValidatedLlmEndpoint("api.openai.com", 443, "93.184.216.34", "/v1/chat/completions")

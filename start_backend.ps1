@@ -6,6 +6,10 @@ param(
     [int]$McpPort = 8010,
     [string]$McpPython = $env:LYRA_MCP_PYTHON,
     [switch]$SkipMcp,
+    [ValidateSet('central', 'poll')]
+    [string]$DispatchMode = 'central',
+    [ValidateSet('embedded', 'external')]
+    [string]$WorkerMode = 'external',
     [switch]$Production
 )
 
@@ -82,6 +86,8 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 . (Join-Path $root 'scripts\ensure_mysql.ps1') -Root $root
+$env:LYRA_EXECUTION_DISPATCH = $DispatchMode
+$env:LYRA_WORKER_MODE = $WorkerMode
 if ($Production) {
     . (Join-Path $root 'scripts\production_preflight.ps1')
     $env:LYRA_WORKER_MODE = 'external'

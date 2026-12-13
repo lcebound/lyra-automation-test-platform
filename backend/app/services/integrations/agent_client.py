@@ -37,6 +37,7 @@ class AgentServiceClient:
                 response = httpx.request(
                     "GET", self.base_url + "/readyz", headers=headers,
                     timeout=min(self.timeout_seconds, 2.0),
+                    trust_env=False,
                 )
                 if response.status_code in {401, 403}:
                     status = "unauthorized"
@@ -96,7 +97,7 @@ class AgentServiceClient:
         if token:
             headers["Authorization"] = f"Bearer {token}"
         try:
-            response = httpx.request(method, self.base_url + path, timeout=self.timeout_seconds, **kwargs)
+            response = httpx.request(method, self.base_url + path, timeout=self.timeout_seconds, trust_env=False, **kwargs)
         except httpx.HTTPError as exc:
             raise AgentServiceUnavailable(f"Agent service is unavailable: {exc}") from exc
         if response.status_code >= 400:

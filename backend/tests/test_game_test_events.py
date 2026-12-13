@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import os
 import tempfile
 import unittest
@@ -98,6 +100,25 @@ class GameTestEventTests(unittest.TestCase):
             trigger_count = conn.execute("SELECT COUNT(*) FROM agent_trigger_jobs").fetchone()[0]
         self.assertEqual(mapping["native_kind"], "automation_run")
         self.assertEqual((snapshot_count, trigger_count), (1, 1))
+
+    def test_chaos_failure_preserves_native_reference_and_deduplicates_trigger(self) -> None:
+        payload = {
+            "id": "chaos-pressure", "status": "assertions_failed",
+            "created_at": "2026-10-16T04:00:00Z", "finished_at": "2026-10-16T04:01:00Z",
+            "result": {"faults_executed": True, "assertion_results": [{"passed": False}]},
+        }
+        with self.database.connect() as conn:
+            first = self.store.capture_chaos_result(conn, payload)
+            second = self.store.capture_chaos_result(conn, payload)
+            snapshots = conn.execute("SELECT result FROM integration_result_snapshots").fetchall()
+            jobs = conn.execute("SELECT id FROM agent_trigger_jobs").fetchall()
+        self.assertEqual(first, second)
+        self.assertEqual((len(snapshots), len(jobs)), (1, 1))
+        snapshot = json.loads(snapshots[0]["result"])
+        self.assertEqual(snapshot["raw_status"], "assertions_failed")
+        self.assertEqual(snapshot["native_reference"]["id"], "chaos-pressure")
+        self.assertEqual(snapshot["native_reference"]["kind"], "chaos_run")
+        self.assertEqual(snapshot["execution_source"], "real")
 
     def test_reconciler_repairs_terminal_runtime_row_without_duplicate(self) -> None:
         with self.database.connect() as conn:

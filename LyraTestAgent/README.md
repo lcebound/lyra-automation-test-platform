@@ -2,8 +2,6 @@
 
 LyraTestAgent is a strict workflow for generating Unreal Lyra C++ CQTests from natural-language test requests. It favors grounded drafts, explicit execution plans, PatchGuard, Unreal build/test feedback, and final reports over pretending a generated test is ready.
 
-See [docs/generation_architecture.md](docs/generation_architecture.md) for the generation states, evidence model, validation loop, and runtime boundaries.
-
 ## Current Flow
 
 1. Read platform test cases and mapped CQTest implementations from indexes.
@@ -11,8 +9,8 @@ See [docs/generation_architecture.md](docs/generation_architecture.md) for the g
 3. Build a compact context package for the planner, then re-run source retrieval for each planned requirement and any human-reviewed edits.
 4. Generate and locally validate a structured TestSpec, including explicit forbidden behaviors.
 5. Normalize standard and project-specific CQTest macros into TestIR, and score references for placeholders, assertions, fixture metadata, and structural reuse.
-6. Build an ImplementationSpec that binds every Arrange / Act / Assert requirement to grounded APIs and one or more CQTest method fragments.
-7. Clone a single complete reference directly, or compose multiple grounded references through the constrained generator; emit requirement-to-code trace markers.
+6. Select a versioned local fixture from TestSpec.environment; bind its declared Arrange capabilities and keep business preparation, actions and assertions grounded in APIs.
+7. Generate business segments and assemble them with the fixed fixture lifecycle; emit requirement-to-code trace markers. Missing map/network/runner contracts remain explicit gaps.
 8. Run PatchGuard and the semantic trace gate.
 9. For real execution, create an isolated Git worktree and apply the patch there.
 10. Build `ShooterTestsRuntime`, run Automation discovery, then execute and require explicit UE log success.

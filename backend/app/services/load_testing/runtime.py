@@ -11,7 +11,7 @@ from typing import Any, Callable
 
 from app.services.load_testing.schemas import LoadScenarioDefinition
 from app.services.load_testing.node_resources import NodeResourceSampler
-from app.services.load_testing.preflight import STATE_FIELDS, joined_game, run_single_bot_probe
+from app.services.load_testing.preflight import STATE_FIELDS, joined_game, native_bot_started, run_single_bot_probe
 from app.services.replay_bridge import ReplayBridgeHub, ReplayBridgeSequenceCompiler
 
 
@@ -371,6 +371,10 @@ class LocalLoadNodeRuntime:
                 event for event in events
                 if event.get("event") in {"replay_started", "load_bot_started"}
             )
+            if bot.behavior_driver == "autonomous_combat" and not native_bot_started(started_event):
+                self._fail_bot(bot, "BotClient is using the legacy combat driver; rebuild with the native Lyra tree adapter")
+                bot.behavior_started = False
+                return
             received_at = started_event.get("received_at")
             if not isinstance(received_at, (int, float)):
                 received_at = time.time()

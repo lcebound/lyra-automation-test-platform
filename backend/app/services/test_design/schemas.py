@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any, Literal
+import re
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -27,6 +28,50 @@ class GenerationPolicy(StrictModel):
     fail_fast: bool = False
     stage_models: dict[str, str] = Field(default_factory=dict)
 
+class GameScope(StrictModel):
+    game_id: str = ""
+    version: str = ""
+    mode: str = ""
+
+
+class GameRuleDocument(StrictModel):
+    rule_id: str = Field(min_length=1)
+    rule_key: str = Field(min_length=1, description="Stable identity of the product rule across revisions")
+    title: str = Field(min_length=1)
+    text: str = Field(min_length=1, max_length=4000)
+    source: str = Field(min_length=1, description="Document path/URL and section; never fetched automatically")
+    revision: str = Field(min_length=1)
+    game_id: str = Field(min_length=1)
+    versions: list[str] = Field(min_length=1)
+    modes: list[str] = Field(default_factory=lambda: ["*"])
+    status: Literal["approved", "draft", "deprecated"] = "draft"
+    source_kind: Literal["product_rule", "design_document", "config_contract"] = "product_rule"
+
+    @model_validator(mode="after")
+    def information_only(self) -> "GameRuleDocument":
+        if not all(value.strip() for value in (self.rule_id, self.rule_key, self.title, self.text,
+                                                self.source, self.revision, self.game_id)):
+            raise ValueError("规则内容、标识和来源不能为空白。")
+        if "```" in self.text or re.search(
+            r"(?m)^\s*(?:#include\b|UCLASS\s*\(|TEST_METHOD\s*\(|ASSERT_\w+\s*\(|def \w+\s*\()", self.text,
+        ):
+            raise ValueError("游戏规则只接收自然语言信息，请移除代码片段。")
+        return self
+
+
+class GameRuleEvidence(GameRuleDocument):
+    evidence_id: str
+    content_digest: str
+
+
+class GameDomainContext(StrictModel):
+    scope: GameScope = Field(default_factory=GameScope)
+    rules: list[GameRuleEvidence] = Field(default_factory=list)
+    conflicts: list[list[GameRuleEvidence]] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    retrieval: dict[str, Any] = Field(default_factory=dict)
+
+
 class TestDesignJobCreate(StrictModel):
     title: str = Field(min_length=1, max_length=512)
     content: str = Field(min_length=1)
@@ -34,6 +79,14 @@ class TestDesignJobCreate(StrictModel):
     target_platforms: list[str] = Field(default_factory=lambda: ["windows"])
     generation_policy: GenerationPolicy = Field(default_factory=GenerationPolicy)
     llm: dict[str, Any] = Field(default_factory=dict)
+    game_scope: GameScope = Field(default_factory=GameScope)
+    game_rule_documents: list[GameRuleDocument] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def require_rule_scope(self) -> "TestDesignJobCreate":
+        if self.game_rule_documents and (not self.game_scope.game_id.strip() or not self.game_scope.version.strip()):
+            raise ValueError("补充游戏规则时必须指定游戏及版本。")
+        return self
 
 
 class SourceSpan(StrictModel):
@@ -63,6 +116,7 @@ class ConfirmationQuestion(StrictModel):
     reason: str = ""
     related_lines: list[int] = Field(default_factory=list)
     blocking: bool = True
+    domain_rule_refs: list[str] = Field(default_factory=list)
     gap_type: Literal[
         "product_decision",
         "test_setup",
@@ -131,6 +185,7 @@ class TestKnowledgeContext(StrictModel):
     query: str
     evidence: list[TestKnowledgeEvidence] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    game_domain: GameDomainContext = Field(default_factory=GameDomainContext)
 
 
 class QuestionResolution(StrictModel):
@@ -243,10 +298,20 @@ class TestPrecondition(StrictModel):
     implementation_refs: list[str] = Field(default_factory=list)
 
 
+class StepTermination(StrictModel):
+    subject: str = Field(min_length=1)
+    operator: str = Field(min_length=1)
+    expected: Any
+    evidence_refs: list[str] = Field(min_length=1)
+
+
 class TestStep(StrictModel):
     step_id: str
     action: str = Field(min_length=1)
     repeat: int = Field(default=1, ge=1)
+    repeat_evidence: str = ""
+    until: StepTermination | None = Field(default=None,
+        description="Observable termination condition for one complete bounded operation, distinct from a fixed repeat count")
     source_action_order: int | None = Field(default=None, ge=1)
     expected: list[str] = Field(default_factory=list)
     expected_oracle_refs: list[list[str]] = Field(default_factory=list,
@@ -260,6 +325,7 @@ class TestOracle(StrictModel):
     subject: str = Field(min_length=1)
     operator: str = Field(min_length=1)
     expected: Any
+    literal_evidence: str = ""
     checkpoint_after: str
     evidence_refs: list[str] = Field(default_factory=list)
     implementation_refs: list[str] = Field(default_factory=list)
@@ -267,6 +333,10 @@ class TestOracle(StrictModel):
 
 class TestEnvironment(StrictModel):
     map_name: str = ""
+    map_directory: str = ""
+    fixture_id: str = ""
+    fixture_requirements: dict[str, list[str]] = Field(default_factory=dict)
+    timeout_seconds: float = Field(default=30, ge=1, le=300)
     experience: str = ""
     game_feature_plugins: list[str] = Field(default_factory=list)
     net_mode: Literal["standalone", "client_server", "dedicated_server"] = "standalone"
@@ -305,6 +375,8 @@ class GameTestCase(StrictModel):
     automation: AutomationInfo = Field(default_factory=AutomationInfo)
     review_status: Literal["draft", "ai_reviewed", "needs_revision", "human_approved", "rejected"] = "draft"
     version: int = Field(default=1, ge=1)
+    domain_rule_refs: list[str] = Field(default_factory=list)
+    domain_rule_evidence: list[GameRuleEvidence] = Field(default_factory=list)
 
 
 class CaseBatch(StrictModel):
@@ -327,11 +399,21 @@ class ReviewIssue(StrictModel):
     severity: Literal["error", "warning"] = "warning"
     message: str
     evidence_refs: list[str] = Field(default_factory=list)
+    domain_rule_refs: list[str] = Field(default_factory=list)
+
+
+class ReviewFindingAudit(StrictModel):
+    issue: ReviewIssue
+    disposition: Literal["supported", "unsupported"]
+    reason: str = Field(min_length=1)
+    requirement_quote: str = ""
 
 
 class ReviewResult(StrictModel):
     issues: list[ReviewIssue] = Field(default_factory=list)
     summary: str = ""
+    finding_audits: list[ReviewFindingAudit] = Field(default_factory=list)
+    reviewer_summary: str = ""
 
 
 class ValidationReport(StrictModel):

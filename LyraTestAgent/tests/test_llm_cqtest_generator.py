@@ -261,6 +261,24 @@ class LlmCqTestGeneratorTests(unittest.TestCase):
         self.assertEqual({s['symbol']:s['functions'] for s in scoped}, {"UDevice": ["Primary"], "UFixture": ["GetDevice", "GetTypedDevice"]})
         self.assertEqual(scoped[1]['reference_dependency_functions'], ['GetDevice', 'GetTypedDevice'])
 
+    def test_active_command_scope_keeps_curated_observers_but_not_other_commands(self) -> None:
+        from LyraTestAgent.tools.llm_cqtest_generator import _scope_sources_to_active_exploration
+        sources = [{"symbol": "UDevice", "header": "Device.h", "functions": ["Fire", "Reload", "ReadAmmo"],
+                    "capabilities": {"ammo": {"assert": ["ReadAmmo"]}}}]
+        plan = {"exploration": {"active_candidate_ids": ["C1"]},
+                "capability_candidates": [{"candidate_id": "C1", "symbol": "UDevice", "function": "Fire"}]}
+        scoped = _scope_sources_to_active_exploration(sources, plan)
+        self.assertEqual(scoped[0]["functions"], ["Fire", "ReadAmmo"])
+
+    def test_active_input_path_keeps_verified_companions_and_rejects_unknown_dependencies(self) -> None:
+        from LyraTestAgent.tools.llm_cqtest_generator import _scope_sources_to_active_exploration
+        sources = [{"symbol": "UInput", "header": "Input.h", "functions": ["Press", "Process", "Release", "Reload"],
+                    "method_dependencies": {"Press": ["Process", "Release", "Unknown"], "Process": ["Press"]}}]
+        plan = {"exploration": {"active_candidate_ids": ["C1"]},
+                "capability_candidates": [{"candidate_id": "C1", "symbol": "UInput", "function": "Press"}]}
+        scoped = _scope_sources_to_active_exploration(sources, plan)
+        self.assertEqual(scoped[0]["functions"], ["Press", "Process", "Release"])
+
     def test_reference_keeps_fixture_fields_and_helpers_without_unrelated_actions(self) -> None:
         source = '''TEST_CLASS_WITH_FLAGS(FReference, "Tests", EAutomationTestFlags::EditorContext)
         {

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -23,6 +24,72 @@ new file mode 100644
 
 
 class ExecutionWorkspaceTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows directory junction semantics")
+    def test_source_junction_is_flattened_without_writing_through_external_input(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp).resolve()
+            repo = base / "repo"
+            alias = repo / "Plugins/Alias"
+            alias.mkdir(parents=True)
+            (repo / "Sample.uproject").write_text("{}", encoding="utf8")
+            (alias / "Api.h").write_text("old", encoding="utf8")
+            self._git(repo, "init")
+            self._git(repo, "add", ".")
+            self._git(repo, "-c", "user.email=test@example.invalid", "-c", "user.name=Test", "commit", "-m", "base")
+            external = base / "external"
+            self.assertTrue(alias.resolve().is_relative_to(base))
+            self.assertTrue(external.resolve().is_relative_to(base))
+            alias.rename(external)
+            result = subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(external)], capture_output=True)
+            self.assertEqual(result.returncode, 0)
+            (external / "Api.h").write_text("current", encoding="utf8")
+            config = base / "config.json"
+            config.write_text(json.dumps({"project_root": str(repo), "project_path": str(repo / "Sample.uproject")}), encoding="utf8")
+            workspace = prepare_execution_workspace(config, PATCH, base / "runs")
+            try:
+                copied = workspace.project_root / "Plugins/Alias/Api.h"
+                self.assertTrue(copied.resolve().is_relative_to(workspace.project_root))
+                self.assertEqual(copied.read_text(encoding="utf8"), "current")
+                copied.write_text("isolated build input", encoding="utf8")
+                self.assertEqual((external / "Api.h").read_text(encoding="utf8"), "current")
+                entry = next(item for item in workspace.source_snapshot["files"] if item["path"] == "Plugins/Alias/Api.h")
+                self.assertEqual(Path(entry["resolved_source"]), external / "Api.h")
+            finally:
+                remove_execution_workspace(workspace)
+
+    def test_snapshot_preserves_current_inputs_without_editing_original_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            repo = base / "repo"
+            repo.mkdir()
+            self._git(repo, "init")
+            (repo / "Source").mkdir()
+            (repo / "Sample.uproject").write_text("{}", encoding="utf8")
+            (repo / "Source/Public.h").write_text("old", encoding="utf8")
+            (repo / "Source/Deleted.h").write_text("delete", encoding="utf8")
+            self._git(repo, "add", ".")
+            self._git(repo, "-c", "user.email=test@example.invalid", "-c", "user.name=Test", "commit", "-m", "base")
+            (repo / "Source/Public.h").write_text("current exported API", encoding="utf8")
+            (repo / "Source/Deleted.h").unlink()
+            (repo / "Source/Untracked.cpp").write_text("current source dependency", encoding="utf8")
+            (repo / "Saved").mkdir()
+            (repo / "Saved/Unrelated.cpp").write_text("not an input", encoding="utf8")
+            before = subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain"])
+            config = base / "config.json"
+            config.write_text(json.dumps({"project_root": str(repo), "project_path": str(repo / "Sample.uproject")}), encoding="utf8")
+            workspace = prepare_execution_workspace(config, PATCH, base / "runs")
+            try:
+                self.assertEqual((workspace.project_root / "Source/Public.h").read_bytes(), (repo / "Source/Public.h").read_bytes())
+                self.assertTrue((workspace.project_root / "Source/Untracked.cpp").is_file())
+                self.assertFalse((workspace.project_root / "Source/Deleted.h").exists())
+                self.assertFalse((workspace.project_root / "Saved/Unrelated.cpp").exists())
+                entries = {item["path"]: item for item in workspace.source_snapshot["files"]}
+                self.assertTrue(entries["Source/Deleted.h"]["deleted"])
+                self.assertEqual(len(entries["Source/Public.h"]["sha256"]), 64)
+                self.assertEqual(before, subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain"]))
+            finally:
+                remove_execution_workspace(workspace)
+
     def test_target_info_cache_requires_matching_rules_and_complete_target_set(self) -> None:
         from LyraTestAgent.tools.editor_baseline import stage_target_info_cache
         with tempfile.TemporaryDirectory() as temp:

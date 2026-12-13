@@ -1,2 +1,0 @@
-# Notifications services package
-

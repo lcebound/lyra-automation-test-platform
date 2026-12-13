@@ -203,6 +203,7 @@ def _testspec_from_dict(value: dict[str, Any]) -> TestSpec:
         estimated_modified_files=_string_list(value.get("estimated_modified_files")),
         notes=str(value.get("notes") or ""),
         forbidden_behaviors=_string_list(value.get("forbidden_behaviors")),
+        environment=dict(value.get("environment") or {}) if isinstance(value.get("environment"), dict) else {},
     )
 
 

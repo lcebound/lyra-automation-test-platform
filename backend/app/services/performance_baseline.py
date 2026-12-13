@@ -22,42 +22,6 @@ class PerformanceBaselineStore:
         self.path = self.database.sqlite_path
         self.engine = self.database.engine
         self.database.initialize_schema()
-        with self.engine.begin() as conn:
-            conn.execute(text("""
-                CREATE TABLE IF NOT EXISTS schema_migrations (
-                    version VARCHAR(128) NOT NULL PRIMARY KEY,
-                    applied_at VARCHAR(64) NOT NULL
-                )
-            """))
-            conn.execute(text("""
-                CREATE TABLE IF NOT EXISTS performance_baselines (
-                    scenario_key VARCHAR(512) NOT NULL,
-                    device_id VARCHAR(255) NOT NULL,
-                    source_run_id VARCHAR(255) NOT NULL,
-                    metrics TEXT NOT NULL,
-                    created_at VARCHAR(64) NOT NULL,
-                    PRIMARY KEY (scenario_key, device_id)
-                )
-            """))
-            migration_params = {
-                "version": "001_performance_baseline_candidates",
-                "applied_at": datetime.now(timezone.utc).isoformat(),
-            }
-            conn.execute(
-                text("DELETE FROM schema_migrations WHERE version=:version"), migration_params
-            )
-            conn.execute(text("""
-                INSERT INTO schema_migrations(version, applied_at) VALUES (:version, :applied_at)
-            """), migration_params)
-            conn.execute(text("""
-                CREATE TABLE IF NOT EXISTS performance_baseline_candidates (
-                    run_id VARCHAR(255) NOT NULL PRIMARY KEY,
-                    scenario_key VARCHAR(512) NOT NULL,
-                    device_id VARCHAR(255) NOT NULL,
-                    metrics TEXT NOT NULL,
-                    created_at VARCHAR(64) NOT NULL
-                )
-            """))
 
     def promote(self, scenario_key: str, device_id: str, run_id: str, summary: dict) -> dict:
         if summary.get("data_quality") in {"synthetic", "unavailable", None}:

@@ -401,6 +401,8 @@ def _test_dir_from_name(test_name: str) -> str:
 
 def _method_name(test_name: str) -> str:
     leaf = test_name.split(".")[-1] if test_name else "Generated"
+    if re.fullmatch(r"V\d+", leaf) and "." in test_name:
+        leaf = "_".join(test_name.split(".")[-2:])
     method = "B_Test_" + _safe_identifier(leaf)
     return method if method != "B_Test_" else "B_Test_Generated"
 

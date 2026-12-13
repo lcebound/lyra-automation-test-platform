@@ -35,9 +35,11 @@ class TestSpecAdapter:
             for index, text in enumerate(arrange, start=1)
         ]
         design_contracts.extend({
-            "requirement_id": step_ids[step.step_id], "phase": "act", "goal": step.action,
+            "requirement_id": step_ids[step.step_id], "phase": "act", "goal": self._step_action(step),
             "source_id": step.step_id, "source_kind": "step",
             "repeat": step.repeat,
+            "repeat_evidence": step.repeat_evidence,
+            "until": step.until.model_dump() if step.until else None,
             "source_action_order": step.source_action_order,
             "evidence_refs": step.evidence_refs, "implementation_refs": step.implementation_refs,
         } for step in case.steps)
@@ -62,6 +64,7 @@ class TestSpecAdapter:
                 "source_id": oracle.oracle_id, "source_kind": "oracle",
                 "checkpoint_after": step_ids[oracle.checkpoint_after],
                 "subject": oracle.subject, "operator": oracle.operator, "expected": oracle.expected,
+                "literal_evidence": oracle.literal_evidence,
                 "evidence_refs": oracle.evidence_refs, "implementation_refs": oracle.implementation_refs,
                 "covered_step_expectations": [
                     {"source_id": step.step_id, "expected_index": index, "text": expected,
@@ -78,14 +81,18 @@ class TestSpecAdapter:
             "requested_platforms": case.target_platforms,
             "recommended_runner": decision.decision,
             "design_version": case.version,
+            "domain_rule_refs": case.domain_rule_refs,
+            "domain_rule_evidence": [item.model_dump() for item in case.domain_rule_evidence],
         }
+        for contract in design_contracts:
+            contract["domain_rule_refs"] = case.domain_rule_refs
         return {
             "test_name": f"{self._test_name(case.title, case.case_id)}.V{case.version}",
             "test_type": "CQTest",
             "target_module": "ShooterTestsRuntime",
             "target_behavior": case.objective,
             "arrange": arrange,
-            "act": [item.action for item in case.steps],
+            "act": [self._step_action(item) for item in case.steps],
             "assert": assert_lines,
             "source_dependencies": decision.required_capabilities,
             "execution_mode": "编辑器自动化",
@@ -98,6 +105,13 @@ class TestSpecAdapter:
             **notes,
             "design_contracts": design_contracts,
         }
+
+    @staticmethod
+    def _step_action(step) -> str:
+        if step.until is None:
+            return step.action
+        condition = step.until
+        return f"{step.action}（直到 {condition.subject} {condition.operator} {condition.expected}）"
 
     @staticmethod
     def _oracle_text(oracle: dict) -> str:

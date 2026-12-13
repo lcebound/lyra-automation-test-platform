@@ -1,0 +1,254 @@
+{
+  "scope": "Manual diagnostic reused as development set; single preferred method, not exhaustive relevance judgments.",
+  "cases": [
+    {
+      "id": "jump-0",
+      "split": "diagnostic",
+      "variant": 0,
+      "query": "角色跳跃后离地，随后落地",
+      "relevant_methods": [
+        "Player_JumpLeavesGroundAndLands"
+      ],
+      "relevant_symbols": [
+        "ALyraCharacter",
+        "ULyraCharacterMovementComponent"
+      ]
+    },
+    {
+      "id": "jump-1",
+      "split": "diagnostic",
+      "variant": 1,
+      "query": "人物先腾空，再回到地面",
+      "relevant_methods": [
+        "Player_JumpLeavesGroundAndLands"
+      ],
+      "relevant_symbols": [
+        "ALyraCharacter",
+        "ULyraCharacterMovementComponent"
+      ]
+    },
+    {
+      "id": "crouch-0",
+      "split": "diagnostic",
+      "variant": 0,
+      "query": "角色蹲伏后恢复站立",
+      "relevant_methods": [
+        "Player_CrouchAndStandTransitions"
+      ],
+      "relevant_symbols": [
+        "ALyraCharacter",
+        "ULyraHeroComponent"
+      ]
+    },
+    {
+      "id": "crouch-1",
+      "split": "diagnostic",
+      "variant": 1,
+      "query": "人物压低身体后再直起身",
+      "relevant_methods": [
+        "Player_CrouchAndStandTransitions"
+      ],
+      "relevant_symbols": [
+        "ALyraCharacter",
+        "ULyraHeroComponent"
+      ]
+    },
+    {
+      "id": "consume-0",
+      "split": "diagnostic",
+      "variant": 0,
+      "query": "背包有5个物品，消耗2个后剩余3个",
+      "relevant_methods": [
+        "ExactConsume_RemovesRequestedNumberOnly"
+      ],
+      "relevant_symbols": [
+        "ULyraInventoryManagerComponent"
+      ]
+    },
+    {
+      "id": "consume-1",
+      "split": "diagnostic",
+      "variant": 1,
+      "query": "持有五件道具，使用其中两件，剩下三件",
+      "relevant_methods": [
+        "ExactConsume_RemovesRequestedNumberOnly"
+      ],
+      "relevant_symbols": [
+        "ULyraInventoryManagerComponent"
+      ]
+    },
+    {
+      "id": "reload-0",
+      "split": "diagnostic",
+      "variant": 0,
+      "query": "弹匣未满时手动换弹，备用弹药转入弹匣后能够开火",
+      "relevant_methods": [
+        "PartialMagazine_ManualReloadTransfersSpareAmmoAndRestoresFire"
+      ],
+      "relevant_symbols": [
+        "ULyraInventoryItemInstance"
+      ]
+    },
+    {
+      "id": "reload-1",
+      "split": "diagnostic",
+      "variant": 1,
+      "query": "枪里还剩几发，按换弹键补充子弹，然后继续射击",
+      "relevant_methods": [
+        "PartialMagazine_ManualReloadTransfersSpareAmmoAndRestoresFire"
+      ],
+      "relevant_symbols": [
+        "ULyraInventoryItemInstance"
+      ]
+    },
+    {
+      "id": "respawn-0",
+      "split": "diagnostic",
+      "variant": 0,
+      "query": "开火击杀敌人后，验证对方能够复活",
+      "relevant_methods": [
+        "B_Test_RealFire_KillsAndRespawnsRemoteClient"
+      ],
+      "relevant_symbols": [
+        "ULyraHealthComponent",
+        "ALyraGameMode"
+      ]
+    },
+    {
+      "id": "respawn-1",
+      "split": "diagnostic",
+      "variant": 1,
+      "query": "射击让对手死亡，再确认对手重新生成可控制角色",
+      "relevant_methods": [
+        "B_Test_RealFire_KillsAndRespawnsRemoteClient"
+      ],
+      "relevant_symbols": [
+        "ULyraHealthComponent",
+        "ALyraGameMode"
+      ]
+    },
+    {
+      "id": "friendly-0",
+      "split": "diagnostic",
+      "variant": 0,
+      "query": "开火攻击队友，队友生命值不应下降",
+      "relevant_methods": [
+        "B_Test_RealFire_DoesNotDamageFriendlyClient"
+      ],
+      "relevant_symbols": [
+        "ULyraTeamSubsystem"
+      ]
+    },
+    {
+      "id": "friendly-1",
+      "split": "diagnostic",
+      "variant": 1,
+      "query": "朝同阵营人物射击，确认没有误伤",
+      "relevant_methods": [
+        "B_Test_RealFire_DoesNotDamageFriendlyClient"
+      ],
+      "relevant_symbols": [
+        "ULyraTeamSubsystem"
+      ]
+    },
+    {
+      "id": "heal-0",
+      "split": "diagnostic",
+      "variant": 0,
+      "query": "角色受伤后在治疗点恢复生命值",
+      "relevant_methods": [
+        "PlayerMissingHealth_OnHealSpawner_RestoresHealth"
+      ],
+      "relevant_symbols": [
+        "ULyraHealthComponent",
+        "ULyraHealthSet"
+      ]
+    },
+    {
+      "id": "heal-1",
+      "split": "diagnostic",
+      "variant": 1,
+      "query": "残血人物进入补给区域，确认血量回升",
+      "relevant_methods": [
+        "PlayerMissingHealth_OnHealSpawner_RestoresHealth"
+      ],
+      "relevant_symbols": [
+        "ULyraHealthComponent",
+        "ULyraHealthSet"
+      ]
+    },
+    {
+      "id": "tag-0",
+      "split": "diagnostic",
+      "variant": 0,
+      "query": "增加和移除GameplayTag堆栈，验证数量变化",
+      "relevant_methods": [
+        "Lyra.Basic.Unit.GameplayTagStack.Mutations"
+      ],
+      "relevant_symbols": [
+        "FGameplayTagStackContainer"
+      ]
+    },
+    {
+      "id": "tag-1",
+      "split": "diagnostic",
+      "variant": 1,
+      "query": "给状态标签增加计数，再减去一部分，检查剩余层数",
+      "relevant_methods": [
+        "Lyra.Basic.Unit.GameplayTagStack.Mutations"
+      ],
+      "relevant_symbols": [
+        "FGameplayTagStackContainer"
+      ]
+    },
+    {
+      "id": "slot-0",
+      "split": "diagnostic",
+      "variant": 0,
+      "query": "装备栏插槽越界访问应被拒绝",
+      "relevant_methods": [
+        "Lyra.Basic.MinimalWorld.QuickBar.ValidatesSlots"
+      ],
+      "relevant_symbols": [
+        "ULyraQuickBarComponent"
+      ]
+    },
+    {
+      "id": "slot-1",
+      "split": "diagnostic",
+      "variant": 1,
+      "query": "向快捷栏传入非法槽位编号，确认不会接受",
+      "relevant_methods": [
+        "Lyra.Basic.MinimalWorld.QuickBar.ValidatesSlots"
+      ],
+      "relevant_symbols": [
+        "ULyraQuickBarComponent"
+      ]
+    },
+    {
+      "id": "camera-0",
+      "split": "diagnostic",
+      "variant": 0,
+      "query": "相机旋转插值应选择最短路径",
+      "relevant_methods": [
+        "Lyra.Basic.Unit.CameraModeView.UsesShortestRotationPath"
+      ],
+      "relevant_symbols": [
+        "FLyraCameraModeView"
+      ]
+    },
+    {
+      "id": "camera-1",
+      "split": "diagnostic",
+      "variant": 1,
+      "query": "视角从接近一圈的位置转到零附近，不应绕远路",
+      "relevant_methods": [
+        "Lyra.Basic.Unit.CameraModeView.UsesShortestRotationPath"
+      ],
+      "relevant_symbols": [
+        "FLyraCameraModeView"
+      ]
+    }
+  ],
+  "source_label_scope": "Manual related-owner judgments, not exhaustive API binding or full implementation evidence; added during development."
+}

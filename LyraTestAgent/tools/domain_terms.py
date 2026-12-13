@@ -2,6 +2,11 @@ from __future__ import annotations
 
 
 DOMAIN_SYNONYMS = {
+    "leap": ["jump", "airborne"],
+    "touch down": ["landed", "grounded"],
+    "腾空": ["jump", "airborne"],
+    "回到地面": ["landed", "grounded"],
+    "道具": ["inventory", "item"],
     "开火": ["fire", "shoot", "weapon"],
     "射击": ["fire", "shoot", "weapon"],
     "武器": ["weapon", "equipment"],
@@ -33,6 +38,23 @@ DOMAIN_SYNONYMS = {
     "蹲伏": ["crouch", "movement", "pawn"],
     "跳": ["jump", "movement", "pawn"],
     "跳跃": ["jump", "pawn"],
+    "换弹": ["reload", "magazine", "ammo"],
+    "装填": ["reload", "magazine", "ammo"],
+    "复活": ["respawn", "restart", "death"],
+    "重生": ["respawn", "restart", "death"],
+    "击杀": ["kill", "death"],
+    "队友": ["teammate", "friendly", "team"],
+    "同阵营": ["friendly", "team"],
+    "治疗": ["heal", "restore", "health"],
+    "回血": ["heal", "restore", "health"],
+    "槽位": ["slot", "quickbar", "index"],
+    "栏位": ["slot", "quickbar", "index"],
+    "装备栏": ["quickbar", "slot", "inventory"],
+    "越界": ["out of range", "invalid", "index"],
+    "索引": ["index"],
+    "镜头": ["camera", "rotation"],
+    "视角": ["camera", "rotation"],
+    "插值": ["interpolate", "blend"],
 }
 
 

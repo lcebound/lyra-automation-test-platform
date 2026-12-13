@@ -39,6 +39,7 @@ def parse_test_classes(text: str) -> list[dict[str, Any]]:
                     "cloneable": not custom,
                     "base_fixture": infer_base_fixture(class_name, class_text, match.group(1)),
                     "setup_text": extract_setup_text(class_text),
+                    "teardown_text": extract_setup_text(class_text, phase="AFTER_EACH"),
                     "class_text": class_text,
                 }
             )
@@ -56,7 +57,7 @@ def owning_test_class(classes: list[dict[str, Any]], offset: int) -> dict[str, A
 
 def method_quality(body: str, class_info: dict[str, Any]) -> dict[str, Any]:
     setup = str(class_info.get("setup_text") or "")
-    placeholder = is_placeholder_test(body) or is_placeholder_test(setup)
+    placeholder = is_placeholder_test(body) or is_placeholder_test(setup) or is_placeholder_test(str(class_info.get("teardown_text") or ""))
     assertion_patterns = r"\b(?:ASSERT_THAT|TestTrue|TestFalse|TestEqual|EXPECT_[A-Z_]+)\s*\("
     direct_assertion = bool(re.search(assertion_patterns, body))
     helper_oracle = bool(re.search(r"\b(?:Is|Has|Verify|Validate|Check|Test)[A-Za-z0-9_]*\s*\(", body))
@@ -72,7 +73,15 @@ def method_quality(body: str, class_info: dict[str, Any]) -> dict[str, Any]:
 
 
 def method_ir(body: str, class_info: dict[str, Any]) -> dict[str, Any]:
+    from LyraTestAgent.tools.cpp_value_flow import local_helper_bodies, reachable_helper_code, api_call_pattern
+
     setup = str(class_info.get("setup_text") or "")
+    teardown = str(class_info.get("teardown_text") or "")
+    class_text = str(class_info.get("class_text") or "")
+    helpers = local_helper_bodies(str(class_info.get("support_text") or "") + "\n" + class_text)
+    reachable = reachable_helper_code(body + "\n" + setup + "\n" + teardown, helpers)
+    dependencies = {name: code for name, code in helpers.items()
+                    if re.search(api_call_pattern(name), reachable)}
     return {
         "fixture": {
             "macro": class_info.get("macro") or "",
@@ -91,13 +100,22 @@ def method_ir(body: str, class_info: dict[str, Any]) -> dict[str, Any]:
             "semantic_terms": semantic_keys(body),
             "calls": called_functions(body),
         },
+        "teardown": {"text": teardown, "calls": called_functions(teardown)},
         "quality": method_quality(body, class_info),
+        "dependencies": {"fixture": class_info.get("class_name") or "",
+                         "base_fixture": class_info.get("base_fixture") or "",
+                         "helper_bodies": dependencies,
+                         "teardown_text": teardown,
+                         "verification_level": "source_indexed",
+                         "complete": False},
     }
 
 
-def extract_setup_text(class_text: str) -> str:
+def extract_setup_text(class_text: str, *, phase: str = "BEFORE_EACH") -> str:
     blocks: list[str] = []
-    for match in re.finditer(r"\b(?:BEFORE_EACH|AFTER_EACH)\s*\([^)]*\)\s*\{", class_text):
+    if phase not in {"BEFORE_EACH", "AFTER_EACH"}:
+        raise ValueError(f"Unknown CQTest lifecycle phase: {phase}")
+    for match in re.finditer(r"\b" + phase + r"\s*\([^)]*\)\s*\{", class_text):
         open_brace = class_text.find("{", match.start())
         close_brace = matching_brace(class_text, open_brace)
         if close_brace >= 0:
@@ -131,17 +149,9 @@ def called_functions(text: str) -> list[str]:
 
 
 def matching_brace(text: str, open_index: int) -> int:
-    if open_index < 0:
-        return -1
-    depth = 0
-    for index in range(open_index, len(text)):
-        if text[index] == "{":
-            depth += 1
-        elif text[index] == "}":
-            depth -= 1
-            if depth == 0:
-                return index
-    return -1
+    from LyraTestAgent.tools.build_lyra_symbols_index import _matching_delimiter
+
+    return _matching_delimiter(text, open_index, "{", "}")
 
 
 def line_number(text: str, offset: int) -> int:

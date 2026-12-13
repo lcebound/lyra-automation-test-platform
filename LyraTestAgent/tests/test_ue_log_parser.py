@@ -8,6 +8,30 @@ from LyraTestAgent.tools.ue_log_parser import parse_unreal_log
 
 
 class UeLogParserTests(unittest.TestCase):
+    def test_background_service_timeout_warning_is_preserved_as_a_warning(self):
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / "automation.log"
+            log.write_text('LogAutomationController: Display: Test Started. Name={Run} Path={Suite.Run}\n'
+                           'LogHttp: Warning: HTTP request timed out after 3.00 seconds URL=https://example.org/status\n'
+                           'LogAutomationController: Display: Test Completed. Result={Success} Path={Suite.Run}\n', encoding="utf8")
+            result = parse_unreal_log(log, "Suite.Run")
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["warning_count"], 1)
+        self.assertIn("LogHttp", result["warnings"][0]["message"])
+
+    def test_localized_pie_blueprint_errors_are_recorded_in_the_requested_session(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / "automation.log"
+            log.write_text(
+                'PIE: Error: startup blueprint error\n'
+                'LogAutomationController: Display: Test Started. Name={Run} Path={Lyra.Map.Run}\n'
+                '[2026.10.20-03.08.53:519][268]PIE: Error: 蓝图运行时错误：返回对象为空\n'
+                'LogAutomationController: Error: PIE: 蓝图运行时错误：返回对象为空 [log]\n', encoding="utf-8")
+            result = parse_unreal_log(log, "Lyra.Map.Run")
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["ignored_pre_session_errors"], 1)
+        self.assertEqual(result["errors"][0]["error_type"], "BlueprintRuntimeError")
+
     def test_detects_latent_timeout_without_startup_noise(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             log = Path(temp) / "automation.log"

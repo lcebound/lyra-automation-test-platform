@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import tempfile
 import threading
 from pathlib import Path
 
+from LyraTestAgent.tools.project_metadata import module_for_file
+
 
 FUNC_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_:<>*&\s]+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
-SYMBOL_INDEX_SCHEMA_VERSION = 3
+SYMBOL_INDEX_SCHEMA_VERSION = 6
 _INDEX_BUILD_LOCK = threading.Lock()
 DEPENDENCY_START_RE = re.compile(r"(?:Public|Private)DependencyModuleNames\.AddRange")
 QUOTED_RE = re.compile(r'"([^"]+)"')
@@ -18,9 +21,20 @@ QUOTED_RE = re.compile(r'"([^"]+)"')
 def build_symbol_index(project_root: Path) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     symbols: list[dict[str, object]] = []
     dependencies: list[dict[str, object]] = []
-    source_by_stem = {path.stem: path for pattern in ("Source/**/*.cpp", "Plugins/**/Source/**/*.cpp") for path in project_root.glob(pattern)}
+    accessor_contract = _attribute_accessor_contract(project_root)
+    source_by_stem: dict[str, list[Path]] = {}
+    for path in (
+        path
+        for pattern in ("Source/**/*.cpp", "Plugins/**/Source/**/*.cpp")
+        for path in project_root.glob(pattern)
+    ):
+        source_by_stem.setdefault(path.stem, []).append(path)
 
-    for build_file in (path for pattern in ("Source/**/*.Build.cs", "Plugins/**/Source/**/*.Build.cs") for path in project_root.glob(pattern)):
+    for build_file in (
+        path
+        for pattern in ("Source/**/*.Build.cs", "Plugins/**/Source/**/*.Build.cs")
+        for path in project_root.glob(pattern)
+    ):
         text = build_file.read_text(encoding="utf-8", errors="ignore")
         module = build_file.stem.removesuffix(".Build")
         dependencies.append(
@@ -31,26 +45,33 @@ def build_symbol_index(project_root: Path) -> tuple[list[dict[str, object]], lis
             }
         )
 
-    for header in (path for pattern in ("Source/**/*.h", "Plugins/**/Source/**/*.h") for path in project_root.glob(pattern)):
+    for header in (
+        path for pattern in ("Source/**/*.h", "Plugins/**/Source/**/*.h") for path in project_root.glob(pattern)
+    ):
         text = header.read_text(encoding="utf-8", errors="ignore")
         rel = header.relative_to(project_root).as_posix()
-        module = _module_from_path(rel)
+        module = module_for_file(header, project_root)
+        matching_sources = [
+            path for path in source_by_stem.get(header.stem, [])
+            if module_for_file(path, project_root) == module
+        ]
+        source = matching_sources[0] if len(matching_sources) == 1 else None
         declarations = _unreal_declarations(text)
         for kind, symbol, parent, body in declarations:
             if _valid_symbol(symbol):
                 symbols.append(
                     _symbol_entry(
-                        symbol, kind, header, source_by_stem.get(header.stem), module, parent, body, project_root
+                        symbol, kind, header, source, module, parent, body, project_root, accessor_contract
                     )
                 )
-        if not declarations:
-            for kind, symbol, parent, body in _plain_declarations(text):
-                if _valid_symbol(symbol):
-                    symbols.append(
-                        _symbol_entry(
-                            symbol, kind, header, source_by_stem.get(header.stem), module, parent, body, project_root
-                        )
+        reflected_symbols = {symbol for _, symbol, _, _ in declarations}
+        for kind, symbol, parent, body in _plain_declarations(text):
+            if _valid_symbol(symbol) and symbol not in reflected_symbols:
+                symbols.append(
+                    _symbol_entry(
+                        symbol, kind, header, source, module, parent, body, project_root, accessor_contract
                     )
+                )
     return symbols, dependencies
 
 
@@ -107,15 +128,25 @@ def _symbol_index_rebuild_reason(project_root: Path, symbols_output: Path, depen
         return "symbol_index_missing"
     if not dependencies_output.exists() or dependencies_output.stat().st_size == 0:
         return "dependency_index_missing"
-    first_line = next((line for line in symbols_output.read_text(encoding="utf-8", errors="ignore").splitlines() if line.strip()), "")
+    first_line = next(
+        (line for line in symbols_output.read_text(encoding="utf-8", errors="ignore").splitlines() if line.strip()), ""
+    )
     try:
         first_entry = json.loads(first_line)
     except (json.JSONDecodeError, TypeError):
         return "symbol_index_invalid"
     if int(first_entry.get("schema_version") or 0) != SYMBOL_INDEX_SCHEMA_VERSION:
         return "symbol_index_schema_changed"
-    source_files = [path for pattern in ("Source/**/*.h", "Source/**/*.Build.cs", "Plugins/**/Source/**/*.h", "Plugins/**/Source/**/*.Build.cs")
-                    for path in project_root.glob(pattern)]
+    source_files = [
+        path
+        for pattern in (
+            "Source/**/*.h",
+            "Source/**/*.Build.cs",
+            "Plugins/**/Source/**/*.h",
+            "Plugins/**/Source/**/*.Build.cs",
+        )
+        for path in project_root.glob(pattern)
+    ]
     newest_source = max((path.stat().st_mtime for path in source_files), default=0.0)
     if newest_source > min(symbols_output.stat().st_mtime, dependencies_output.stat().st_mtime):
         return "lyra_source_newer_than_index"
@@ -131,8 +162,25 @@ def _symbol_entry(
     parent: str | None,
     text: str,
     project_root: Path,
+    accessor_contract: dict[str, str] | None = None,
 ) -> dict[str, object]:
     function_details = _extract_type_function_details(text, symbol, kind)
+    if accessor_contract:
+        code = _strip_comments_preserve_layout(text)
+        for match in re.finditer(r"\bATTRIBUTE_ACCESSORS\s*\(\s*" + re.escape(symbol) + r"\s*,\s*([A-Za-z_]\w*)\s*\)", code):
+            attribute = match.group(1)
+            labels = list(re.finditer(r"\b(public|protected|private)\s*:", code[:match.start()]))
+            access = labels[-1].group(1) if labels else ("public" if kind.lower() in {"struct", "ustruct"} else "private")
+            for name, declaration in (
+                (f"Get{attribute}", f"float Get{attribute}() const"),
+                (f"Get{attribute}Attribute", f"static FGameplayAttribute Get{attribute}Attribute()"),
+                (f"Set{attribute}", f"void Set{attribute}(float NewVal)"),
+                (f"Init{attribute}", f"void Init{attribute}(float NewVal)"),
+            ):
+                if not any(item["name"] == name for item in function_details):
+                    function_details.append({"name": name, "access": access, "declarations": [declaration],
+                                             "generated_by": "ATTRIBUTE_ACCESSORS", "macro_contract": accessor_contract})
+        function_details.sort(key=lambda item: str(item["name"]))
     return {
         "symbol": symbol,
         "schema_version": SYMBOL_INDEX_SCHEMA_VERSION,
@@ -141,6 +189,7 @@ def _symbol_entry(
         "source": source.relative_to(project_root).as_posix() if source else "",
         "module": module,
         "parent": parent or "",
+        "source_revision": hashlib.sha256(header.read_bytes()).hexdigest(),
         # Keep all methods for retrieval, but expose only public methods to the
         # code generator.  A semantically relevant protected/private method is
         # useful search evidence but is not a safe callable API.
@@ -149,6 +198,23 @@ def _symbol_entry(
         "function_details": function_details,
         "keywords": _keywords(symbol, header),
     }
+
+
+def _attribute_accessor_contract(project_root: Path) -> dict[str, str] | None:
+    relative = "Source/LyraGame/AbilitySystem/Attributes/LyraAttributeSet.h"
+    provider = project_root / relative
+    if not provider.is_file():
+        return None
+    code = _strip_comments_preserve_layout(provider.read_text(encoding="utf-8", errors="replace"))
+    match = re.search(r"^\s*#define\s+ATTRIBUTE_ACCESSORS\s*\(ClassName,\s*PropertyName\)[^\r\n]*(?:\r?\n[^\r\n]*){4}", code, re.M)
+    expected = ("GAMEPLAYATTRIBUTE_PROPERTY_GETTER(ClassName,PropertyName)",
+                "GAMEPLAYATTRIBUTE_VALUE_GETTER(PropertyName)",
+                "GAMEPLAYATTRIBUTE_VALUE_SETTER(PropertyName)",
+                "GAMEPLAYATTRIBUTE_VALUE_INITTER(PropertyName)")
+    compact = re.sub(r"\s+|\\", "", match.group(0)) if match else ""
+    if not all(token in compact for token in expected):
+        return None
+    return {"file": relative, "sha256": hashlib.sha256(provider.read_bytes()).hexdigest()}
 
 
 def _module_from_path(rel: str) -> str:
@@ -212,6 +278,7 @@ def _unreal_declarations(text: str) -> list[tuple[str, str, str, str]]:
 
 
 def _plain_declarations(text: str) -> list[tuple[str, str, str, str]]:
+    text = _strip_comments_preserve_layout(text)
     declarations: list[tuple[str, str, str, str]] = []
     pattern = re.compile(
         r"\b(class|struct)\s+(?:(?:[A-Za-z_][A-Za-z0-9_]*_API|UE_API)\s+)?"
@@ -244,6 +311,7 @@ def _extract_type_function_details(body: str, symbol: str, kind: str) -> list[di
         "GENERATED_BODY",
         "UFUNCTION",
         "UPROPERTY",
+        "ATTRIBUTE_ACCESSORS",
         "UE_DECLARE_GAMEPLAY_TAG_EXTERN",
         "if",
         "for",
@@ -268,8 +336,10 @@ def _extract_type_function_details(body: str, symbol: str, kind: str) -> list[di
         declaration = ""
         if closing >= opening:
             prefix = re.split(r"[;{}]|\b(?:public|protected|private)\s*:", match.group(1))[-1].strip()
-            suffix = re.match(r"\s*(?:const\b|noexcept\b|override\b|final\b|\s)*", code[closing + 1:])
-            declaration = re.sub(r"\s+", " ", prefix + " " + code[match.start(2):closing + 1] + (suffix.group(0) if suffix else "")).strip()
+            suffix = re.match(r"\s*(?:const\b|noexcept\b|override\b|final\b|\s)*", code[closing + 1 :])
+            declaration = re.sub(
+                r"\s+", " ", prefix + " " + code[match.start(2) : closing + 1] + (suffix.group(0) if suffix else "")
+            ).strip()
         if current is None or (current["access"] != "public" and access == "public"):
             details[name] = {"name": name, "access": access, "declarations": [declaration] if declaration else []}
         elif access == current["access"] and declaration and declaration not in current["declarations"]:
@@ -310,7 +380,8 @@ def _matching_delimiter(text: str, start: int, opening: str, closing: str) -> in
     depth = 0
     quote = ""
     escaped = False
-    for index in range(start, len(text)):
+    index = start
+    while index < len(text):
         char = text[index]
         if quote:
             if escaped:
@@ -319,6 +390,15 @@ def _matching_delimiter(text: str, start: int, opening: str, closing: str) -> in
                 escaped = True
             elif char == quote:
                 quote = ""
+            index += 1
+            continue
+        if text.startswith("//", index):
+            newline = text.find("\n", index + 2)
+            index = len(text) if newline < 0 else newline + 1
+            continue
+        if text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            index = len(text) if end < 0 else end + 2
             continue
         if char in {'"', "'"}:
             quote = char
@@ -328,6 +408,7 @@ def _matching_delimiter(text: str, start: int, opening: str, closing: str) -> in
             depth -= 1
             if depth == 0:
                 return index
+        index += 1
     return -1
 
 

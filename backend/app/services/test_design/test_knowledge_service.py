@@ -24,8 +24,12 @@ class TestKnowledgeService:
         case_index_path: Path | None = None,
         method_index_path: Path | None = None,
     ) -> None:
-        self.case_index_path = case_index_path or PROJECT_ROOT / "LyraTestAgent" / "indexes" / "platform_test_cases.jsonl"
-        self.method_index_path = method_index_path or PROJECT_ROOT / "LyraTestAgent" / "indexes" / "cqtest_methods.jsonl"
+        self.case_index_path = (
+            case_index_path or PROJECT_ROOT / "LyraTestAgent" / "indexes" / "platform_test_cases.jsonl"
+        )
+        self.method_index_path = (
+            method_index_path or PROJECT_ROOT / "LyraTestAgent" / "indexes" / "cqtest_methods.jsonl"
+        )
 
     def retrieve(self, requirement_text: str, *, limit: int = 5) -> TestKnowledgeContext:
         warnings: list[str] = []
@@ -41,10 +45,17 @@ class TestKnowledgeService:
                 limit=limit,
                 method_index_path=self.method_index_path,
             )
+            retrieval_fallbacks = {
+                (
+                    str((match.get("retrieval") or {}).get("mode") or ""),
+                    str((match.get("retrieval") or {}).get("fallback_reason") or ""),
+                )
+                for match in matches
+                if (match.get("retrieval") or {}).get("fallback_reason")
+            }
+            warnings.extend(f"历史测试检索已降级（{mode}）：{reason}" for mode, reason in sorted(retrieval_fallbacks))
             method_by_id = {
-                str(item.get("id")): item
-                for item in self._read_jsonl(self.method_index_path)
-                if item.get("id")
+                str(item.get("id")): item for item in self._read_jsonl(self.method_index_path) if item.get("id")
             }
             evidence = self._build_evidence(matches, method_by_id)
             if not evidence:
@@ -101,8 +112,18 @@ class TestKnowledgeService:
     @staticmethod
     def _useful_calls(calls: list[object]) -> list[str]:
         infrastructure = {
-            "BEFORE_EACH", "TEST_METHOD", "Then", "Do", "Until", "StartWhen",
-            "ASSERT_THAT", "IsTrue", "IsFalse", "IsNotNull", "FromSeconds", "TEXT",
+            "BEFORE_EACH",
+            "TEST_METHOD",
+            "Then",
+            "Do",
+            "Until",
+            "StartWhen",
+            "ASSERT_THAT",
+            "IsTrue",
+            "IsFalse",
+            "IsNotNull",
+            "FromSeconds",
+            "TEXT",
         }
         values = list(dict.fromkeys(str(call) for call in calls if str(call) not in infrastructure))
         values.sort(

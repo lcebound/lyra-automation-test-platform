@@ -84,6 +84,7 @@ def _testspec() -> TestSpec:
         risk=[],
         similar_tests=["ref"],
         related_sources=["Source/LyraGame/Character/LyraCharacterMovementComponent.h"],
+        environment={"map_directory": "/Game/Tests", "map_name": "TestMap"},
     )
 
 

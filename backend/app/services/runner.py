@@ -65,6 +65,7 @@ class TestRunner:
         db_path: Path | None = None,
         database: Database | None = None,
         job_queue: PersistentExecutionQueue | None = None,
+        restore_runs: bool = True,
     ) -> None:
         self.adb_service = adb_service
         self.config = get_unreal_project_config()
@@ -73,7 +74,7 @@ class TestRunner:
         self._lock = threading.RLock()
         self._windows_log_paths: dict[str, Path] = {}
         self.store = RuntimeStore(database or db_path) if (database or db_path) else None
-        restored = self.store.load("basic_run") if self.store else []
+        restored = self.store.load("basic_run") if self.store and restore_runs else []
         self.runs = {run.id: run for run in (self._restore(item) for item in restored)}
 
     def create_run(self, payload: RunCreate, background: bool = False) -> dict:
@@ -224,6 +225,16 @@ class TestRunner:
                         "console_command is not a supported basic-run action; "
                         "put startup commands in launch_args or use a CQTest/ReplayBridge action"
                     )
+                elif action == "wait":
+                    seconds = float(step.get("seconds", 1))
+                    if not 0 <= seconds <= 86400:
+                        raise ValueError("wait seconds must be between 0 and 86400")
+                    deadline = time.monotonic() + seconds
+                    while time.monotonic() < deadline:
+                        if context:
+                            context.raise_if_cancelled()
+                        time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+                    detail = f"waited {seconds:g} seconds"
                 elif action == "wait_for_log":
                     if run.target_platform == "android":
                         detail = self.adb_service.wait_for_log(

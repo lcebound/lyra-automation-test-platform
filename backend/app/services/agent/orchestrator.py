@@ -93,7 +93,8 @@ def _serialized_task_operation(function):
 class AgentOrchestrator:
     """Human-in-the-loop adapter for the rebuilt LyraTestAgent MVP."""
 
-    def __init__(self, *args: Any, workspace_root: Path | None = None, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, workspace_root: Path | None = None,
+                 restore_records: bool = True, **kwargs: Any) -> None:
         self.workspace_root = workspace_root or Path(__file__).resolve().parents[4]
         self.new_agent_root = self.workspace_root / "LyraTestAgent"
         self.catalog_service = kwargs.get("catalog_service")
@@ -105,14 +106,14 @@ class AgentOrchestrator:
                 or self.new_agent_root / "generated" / "state" / "agent_tasks.sqlite3"
             )
             database = Database.for_sqlite(state_db_path)
-        self._store = AgentTaskStore(database)
+        self._store = AgentTaskStore(database, migrate_legacy=restore_records)
         from app.services.agent.generation_jobs import AgentGenerationJobs
 
         self.generation_jobs = AgentGenerationJobs(self, kwargs.get("job_queue"))
         self._record_locks: dict[str, threading.RLock] = {}
         restored = [
             self._record_from_payload(value) if kwargs.get("job_queue") else self._recover_record(self._record_from_payload(self._latest_payload(value)))
-            for value in self._store.load_all()
+            for value in (self._store.load_all() if restore_records else ())
         ]
         self._records: dict[str, AgentTaskRecord] = {record.id: record for record in restored}
         self._task_order: list[str] = [record.id for record in restored]
@@ -135,6 +136,9 @@ class AgentOrchestrator:
         approval, before any implementation patch is produced.
         """
         record = self._create_testspec_record(request)
+        from LyraTestAgent.tools.execution_environment import resolve_execution_environment
+
+        testspec = resolve_execution_environment(testspec)
         normalized = self._normalize_testspec(testspec)
         self._validate_testspec(normalized)
         record.testspec = normalized
@@ -302,15 +306,29 @@ class AgentOrchestrator:
         execute_build: bool = False,
         execute_test: bool = False,
         review_comments: list[str] | None = None,
+        llm_config: dict[str, Any] | None = None,
     ) -> AgentResponse | None:
         record = self._records.get(task_id)
         if record is None:
             return None
+        self._refresh_llm_context(record, llm_config)
         self._start_operation(record)
         if record.status != STATE_PATCH_REVIEW_REQUIRED:
             raise RuntimeError(f"只有在 {STATE_PATCH_REVIEW_REQUIRED} 状态下才能确认代码补丁，当前状态为 {record.status}。")
         if record.patch_guard.get("status") != "pass":
             raise RuntimeError("PatchGuard 未通过，必须重新生成代码补丁后才能确认。")
+
+        import hashlib
+
+        if (record.execution.get("patch_sha256") == hashlib.sha256(record.patch.encode()).hexdigest()
+                and self._verification(record)["runtime_verified"]):
+            record.human_review["patch_approved"] = True
+            record.human_review["review_comments"].extend(review_comments or [])
+            record.status = STATE_COMPLETED
+            record.summary = "修复补丁已批准，已保存的隔离编译和真实测试证据与该补丁一致。"
+            self._finalize_quality(record)
+            record.artifacts["report"] = self._write_report(record)
+            return self._response(record, record.summary, [])
 
         from LyraTestAgent.tools.execution_workspace import mark_execution_workspace, prepare_execution_workspace
 
@@ -376,6 +394,7 @@ class AgentOrchestrator:
             else:
                 test = self._run_test(record, execute_test, workspace.config_path)
         record.execution = {
+            "patch_sha256": hashlib.sha256(record.patch.encode()).hexdigest(),
             "target_module_build": target_module_build,
             "build": build,
             "build_scope": build_scope,
@@ -425,10 +444,15 @@ class AgentOrchestrator:
                     __import__("LyraTestAgent.tools.patch_guard", fromlist=["patch_guard"]).patch_guard(record.patch)
                 )
                 record.human_review["patch_approved"] = False
-                record.status = STATE_PATCH_REVIEW_REQUIRED
-                record.summary = "严格修复循环生成了新补丁并完成复测，需要再次人工审查。"
-                record.updated_at = self._now()
-                return self._response(record, record.summary, self._tool_calls("completed"))
+                record.artifacts["patch"] = str(repair.get("repaired_patch") or record.artifacts.get("patch") or "")
+                repaired_execution = record.execution
+                if (repaired_execution.get("build", {}).get("passed") is True
+                        and (not execute_test or (repaired_execution.get("discovery", {}).get("status") == "found"
+                                                  and repaired_execution.get("test", {}).get("passed") is True))):
+                    record.status = STATE_PATCH_REVIEW_REQUIRED
+                    record.summary = "严格修复循环生成的新补丁已通过请求的复测，需要再次审查。"
+                    record.updated_at = self._now()
+                    return self._response(record, record.summary, self._tool_calls("completed"))
         else:
             record.repair = {"attempted": False, "repair_count": 0, "reason": "执行未失败，无需修复。"}
         from LyraTestAgent.tools.failure_routing import classify_execution_failure
@@ -861,6 +885,8 @@ class AgentOrchestrator:
         return merged
 
     def _generate_patch_for_record(self, record: AgentTaskRecord, user_feedback: str) -> AgentResponse:
+        previous_patch = record.patch
+        previous_failure = self._execution_failure_log(record.id, record.execution, 0) if record.execution else None
         self._invalidate_execution_evidence(record)
         record.status = STATE_EVIDENCE_PLANNING
         record.updated_at = self._now()
@@ -919,6 +945,7 @@ class AgentOrchestrator:
             capability_asset_search = retrieve_capability_assets(
                 self._testspec_retrieval_query(testspec.to_dict(), record.target_platforms),
                 project_root, methods_index,
+                similar_tests=record.grounding["similar_tests"], include_fixtures=False,
             )
             record.grounding["capability_assets"] = capability_asset_search
             self._trace_step(
@@ -953,6 +980,10 @@ class AgentOrchestrator:
                 capability_asset_search,
             )
             llm_config = self.generation_jobs.llm_config(record)
+            if previous_failure is not None:
+                from LyraTestAgent.tools.execution_repair import execution_feedback
+
+                llm_config["execution_feedback"] = execution_feedback(previous_patch, previous_failure, testspec)
             exploration_dir = self.new_agent_root / "generated" / "exploration" / record.id
             if plan_object.mode == EXPLORATORY_MODE and plan_object.planning_status != PLAN_CAPABILITY_GAP:
                 previous_exploration = (
@@ -960,14 +991,31 @@ class AgentOrchestrator:
                     if isinstance(record.implementation_plan, dict)
                     else {}
                 )
+                import hashlib
+
+                contract_files = ["tools/llm_cqtest_generator.py", "tools/queued_cpp.py", "tools/api_capabilities.py",
+                                  "tools/api_receiver_guard.py",
+                                  "tools/api_linkage.py", "tools/repair_diagnosis.py",
+                                  "tools/cqtest_generator.py", "tools/gameplay_tag_registry.py",
+                                  "config/test_api_catalog.json", "config/fixtures.json"]
+                contract_revision = hashlib.sha256(b"".join(
+                    (self.new_agent_root / path).read_bytes() for path in contract_files
+                    if (self.new_agent_root / path).is_file())).hexdigest()
+                if previous_exploration and previous_exploration.get("contract_revision") != contract_revision:
+                    archive = exploration_dir / f"previous-contract-{uuid.uuid4().hex[:8]}.json"
+                    archive.parent.mkdir(parents=True, exist_ok=True)
+                    archive.write_text(json.dumps(previous_exploration, ensure_ascii=False, indent=2), encoding="utf8")
+                    previous_exploration = {}
                 plan_object = begin_exploration(
                     plan_object,
                     session_id=record.id,
                     previous=previous_exploration if isinstance(previous_exploration, dict) else {},
                 )
+                plan_object.exploration["contract_revision"] = contract_revision
                 record.artifacts["exploration"] = persist_exploration(plan_object, exploration_dir)
             implementation_plan = plan_object.to_dict()
             record.implementation_plan = implementation_plan
+            record.grounding["fixture_selection"] = plan_object.fixture_selection
             self._trace_step(
                 record,
                 "implementation_plan",
@@ -996,6 +1044,9 @@ class AgentOrchestrator:
                 candidate_dir = self.new_agent_root / "generated" / "candidates" / record.id / uuid.uuid4().hex
                 record.artifacts["llm_candidates"] = str(candidate_dir)
                 batches = pending_exploration_batches(plan_object) if plan_object.mode == EXPLORATORY_MODE else []
+                if plan_object.mode == EXPLORATORY_MODE and not batches:
+                    raise CqTestGenerationError("探索批次已耗尽；不能退回无范围约束的生成。",
+                                               code="exploration_exhausted")
                 attempts = batches or [{"batch_id": ""}]
                 batch_limit = max(1, min(3, int(llm_config.get("max_exploration_batches") or 2)))
                 attempts = attempts[:batch_limit]
@@ -1481,13 +1532,30 @@ class AgentOrchestrator:
             log_path = self._execution_failure_log(record.id, current_execution, round_number)
             if log_path is None:
                 break
+            from LyraTestAgent.tools.ue_log_parser import parse_unreal_log
+            from LyraTestAgent.tools.execution_plan import cqtest_automation_name
+
+            parsed_failure = parse_unreal_log(log_path, cqtest_automation_name(
+                str((record.approved_testspec or record.testspec).get("test_name") or ""), current_patch))
+            if any(item.get("error_type") == "EnvironmentPortConflict" for item in parsed_failure["errors"]):
+                rounds.append({"round": round_number, "log": str(log_path), "passed": False,
+                               "route": "execution_environment", "error": "Listener port conflict requires environment repair; test code unchanged."})
+                break
             try:
                 repair = repair_patch_from_log(current_patch, log_path, symbols, cqtests)
             except Exception as exc:
-                rounds.append({"round": round_number, "log": str(log_path), "error": str(exc), "passed": False})
-                break
+                try:
+                    repair = self._repair_execution_with_model(record, current_patch, log_path, round_number)
+                except Exception as model_exc:
+                    rounds.append({"round": round_number, "log": str(log_path), "error": str(exc),
+                                   "model_error": str(model_exc), "passed": False})
+                    break
             if not repair.repaired:
-                break
+                try:
+                    repair = self._repair_execution_with_model(record, current_patch, log_path, round_number)
+                except Exception as exc:
+                    rounds.append({"round": round_number, "log": str(log_path), "model_error": str(exc), "passed": False})
+                    break
             current_patch = repair.patch
             guard = patch_guard(current_patch)
             if guard.get("status") != "pass":
@@ -1502,6 +1570,8 @@ class AgentOrchestrator:
                 run_id=f"{record.id}-repair{round_number}-{uuid.uuid4().hex[:8]}",
             )
             record.patch = current_patch
+            record.artifacts["execution_workspace"] = workspace.to_dict()
+            record.artifacts["applied_files"] = workspace.applied_files
             target_module = str(record.approved_testspec.get("target_module") or record.testspec.get("target_module") or "ShooterTestsRuntime")
             target_build = self._run_build(True, workspace.config_path, module=target_module, record=record)
             build = self._run_build(True, workspace.config_path, record=record) if execute_test and target_build.get("passed") is True else target_build
@@ -1524,6 +1594,7 @@ class AgentOrchestrator:
                 discovery = {"executed": False, "status": "skipped", "found": None}
                 test = {"executed": False, "status": "skipped", "passed": None}
             current_execution = {
+                "patch_sha256": __import__("hashlib").sha256(current_patch.encode()).hexdigest(),
                 "target_module_build": target_build,
                 "build": build,
                 "build_scope": build_scope,
@@ -1557,6 +1628,43 @@ class AgentOrchestrator:
             "patch_text": current_patch,
             "final_execution": current_execution,
         }
+
+    def _repair_execution_with_model(self, record: AgentTaskRecord, patch: str, log: Path, round_number: int):
+        """Regenerate through all implementation gates; never text-edit a test to pass."""
+        from LyraTestAgent.tools.implementation_plan import PLAN_READY, ImplementationPlan, promote_plan_with_bindings
+        from LyraTestAgent.tools.llm_client import has_llm_config
+        from LyraTestAgent.tools.llm_cqtest_generator import generate_cqtest_with_llm
+        from LyraTestAgent.tools.repair_from_log import RepairResult
+        from LyraTestAgent.tools.testspec import TestSpec
+
+        config = dict(self.generation_jobs.llm_config(record))
+        if not has_llm_config(config):
+            raise RuntimeError("No model is configured for evidence-constrained execution repair.")
+        from LyraTestAgent.tools.execution_repair import execution_feedback
+
+        approved = TestSpec.from_dict(record.approved_testspec or record.testspec)
+        config["execution_feedback"] = {"round": round_number, **execution_feedback(patch, log, approved)}
+        project_config = json.loads((self.new_agent_root / "config/lyra_paths.json").read_text(encoding="utf8"))
+        directory = self.new_agent_root / "generated/candidates" / record.id / f"execution-repair-{round_number}"
+        generated, bindings = generate_cqtest_with_llm(
+            testspec=approved,
+            project_root=Path(project_config["project_root"]),
+            related_sources=record.grounding.get("related_sources", []),
+            similar_tests=record.grounding.get("similar_tests", []),
+            llm_config=config, attempt_artifact_dir=directory, implementation_plan=record.implementation_plan,
+        )
+        if generated.patch == patch:
+            raise RuntimeError("Execution repair returned an unchanged candidate.")
+        plan = promote_plan_with_bindings(ImplementationPlan.from_dict(record.implementation_plan), bindings)
+        if plan.planning_status != PLAN_READY:
+            raise RuntimeError("Execution repair did not resolve the implementation evidence plan.")
+        from LyraTestAgent.tools.patch_guard import patch_guard
+
+        if patch_guard(generated.patch).get("status") != "pass":
+            raise RuntimeError("Execution repair failed PatchGuard.")
+        record.implementation_plan = plan.to_dict()
+        return RepairResult(True, generated.patch,
+                            [{"type": "model_implementation_repair", "source": str(log), "artifacts": str(directory)}], {})
 
     def _execution_failure_log(
         self,
@@ -1692,8 +1800,20 @@ class AgentOrchestrator:
             if record.pending_operation or record.status in {STATE_BUILDING, STATE_RUNNING_TEST}:
                 raise RuntimeError("运行中的任务不能重算执行验证。")
             previous = record.status
+            test = record.execution.get("test") or {}
+            if test.get("executed") is True and type(test.get("returncode")) is int and test.get("log_path"):
+                from LyraTestAgent.tools.execution_plan import cqtest_automation_name
+                from LyraTestAgent.tools.ue_test_runner import evaluate_automation_result
+
+                expected = cqtest_automation_name(str((record.approved_testspec or record.testspec).get("test_name") or ""), record.patch)
+                verdict = evaluate_automation_result(log_path=Path(test["log_path"]), automation_name=expected,
+                                                    returncode=test["returncode"])
+                record.execution["test"] = {**test, "log_verdict": verdict,
+                                            "passed": verdict["passed"], "status": verdict["status"]}
             verification = self._finalize_quality(record)
-            if verification["runtime_verified"] and previous == STATE_COMPLETED_UNVERIFIED:
+            if (verification["runtime_verified"] and record.patch_guard.get("status") == "pass"
+                    and record.human_review.get("patch_approved") is True
+                    and previous in {STATE_COMPLETED_UNVERIFIED, STATE_FAILED, STATE_IMPLEMENTATION_BLOCKED, STATE_EXPLORATION_REQUIRED}):
                 record.status = STATE_COMPLETED
                 record.summary = "生成测试模块已在隔离工作树编译，Automation 发现和目标测试执行通过。"
             self._trace_step(record, "execution_verification_reassessed", "completed",
@@ -1846,9 +1966,9 @@ class AgentOrchestrator:
         return "lyra.cqtest.generated." + (leaf or uuid.uuid4().hex[:8])
 
     def _method_name(self, name: str) -> str:
-        leaf = name.split(".")[-1] if name else "Generated"
-        safe = self._safe_name(leaf).replace(".", "_")
-        return "B_Test_" + (safe or "Generated")
+        from LyraTestAgent.tools.cqtest_generator import _method_name
+
+        return _method_name(name)
 
     def _suite_from_automation_path(self, automation_path: str) -> str:
         prefix = "Project.CQTest."

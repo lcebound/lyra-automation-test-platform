@@ -19,6 +19,39 @@ from app.storage.schema import (
 
 
 class SchemaMigrationTests(unittest.TestCase):
+    def test_worker_progress_backfill_compiles_for_mysql_without_loading_payload(self):
+        from app.storage.migrations import _create_worker_delivery_progress
+        connection = MagicMock()
+        connection.dialect.name = "mysql"
+        connection.execute.return_value.first.return_value = None
+        with patch("sqlalchemy.schema.Table.create"), patch("sqlalchemy.schema.Index.create"):
+            _create_worker_delivery_progress(connection)
+        statements = [str(call.args[0].compile(dialect=mysql.dialect()))
+                      for call in connection.execute.call_args_list]
+        self.assertIn("ON DUPLICATE KEY UPDATE", statements[-1])
+        self.assertIn("GROUP BY", statements[-1])
+        self.assertNotIn("payload", statements[-1])
+
+    def test_supervised_child_checks_ledger_without_running_migrations(self):
+        from app.storage.migrations import MIGRATIONS
+        with tempfile.TemporaryDirectory() as directory:
+            database = Database.for_sqlite(Path(directory) / "schema.db")
+            database.initialize_schema()
+            child = Database.for_sqlite(database.sqlite_path)
+            try:
+                with patch("app.database.apply_schema_migrations", side_effect=AssertionError("child ran DDL")):
+                    child.require_current_schema()
+                    child.initialize_schema()
+                self.assertTrue(child._schema_initialized)
+                with database.connect() as connection:
+                    connection.execute("DELETE FROM schema_migrations WHERE version = ?", (MIGRATIONS[-1][0],))
+                with self.assertRaisesRegex(RuntimeError, "schema is not current"):
+                    child.require_current_schema()
+                self.assertFalse(child._schema_initialized)
+            finally:
+                child.engine.dispose()
+                database.engine.dispose()
+
     def test_mysql_migration_lock_is_always_released(self):
         engine = MagicMock()
         connection = MagicMock()
@@ -120,6 +153,8 @@ class SchemaMigrationTests(unittest.TestCase):
             self.assertIn("load_test_shards", tables)
             self.assertIn("load_metric_windows", tables)
             self.assertIn("worker_nodes", tables)
+            self.assertIn("device_monitor_nodes", tables)
+            self.assertIn("device_health_samples", tables)
             self.assertIn("audit_events", tables)
             self.assertIn("visual_inspection_results", tables)
             self.assertIn("visual_baselines", tables)
@@ -202,6 +237,13 @@ class SchemaMigrationTests(unittest.TestCase):
                     "20260909_002_chaos_regression_and_recovery",
                     "20260916_001_game_test_integration_domain",
                     "20260916_002_game_test_event_domain",
+                    "20261028_001_central_execution_dispatch",
+                    "20261028_002_worker_performance_delivery",
+                    "20261028_003_worker_performance_metadata",
+                    "20261103_001_device_health_monitor",
+                    "20261103_002_device_health_http",
+                    "20261108_001_worker_delivery_progress",
+                    "20261108_002_worker_retention",
                 ],
             )
 

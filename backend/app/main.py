@@ -1,6 +1,7 @@
 import os
 import logging
 import re
+import socket
 import subprocess
 import time
 import uuid
@@ -9,13 +10,19 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app.config import get_unreal_project_config
+from app.services.central_scheduler import CentralScheduler, SchedulerService
+from app.services.execution_broker import ExecutionPublisher
+from app.services.device_access import DeviceAccessDenied, DeviceGateway, configure_gateway
+from app.services.node_runtime import NodeRuntime
 from app.api.system import create_system_router
+from app.api.device_health import create_device_health_router
 from app.api.automation import create_automation_router
 from app.api.chaos import create_chaos_router
 from app.api.performance_faults import create_performance_fault_router
@@ -58,6 +65,7 @@ from app.services.input_recording import (
     RecordingTimelineUpdate,
 )
 from app.services.network_chaos_injector import NetworkChaosInjector
+from app.services.recording_control import recording_control_for_process
 from app.services.observability import platform_readiness, prometheus_metrics
 from app.services.telemetry import (
     configure_structured_logging,
@@ -80,6 +88,12 @@ from app.services.replay_bridge_rpc import (
     replay_bridge_for_process,
 )
 from app.services.performance_ingest import PerfBatch, PerformanceIngestStore
+from app.services.performance_delivery import (
+    PerformanceSpool, SpoolPublisher, broker_url as performance_broker_url,
+    enabled as performance_delivery_enabled, spool_path,
+)
+from app.services.performance_mq import PerformanceConsumer
+from app.services.performance_process import consumer_process_service
 from app.services.performance_fault_service import PerformanceFaultService
 from app.services.performance_fault_runtime import PerformanceFaultTargetRuntime
 from app.services.unreal import UnrealProjectService
@@ -98,26 +112,33 @@ from app.services.integrations import (
     AgentServiceUnavailable,
 )
 from app.services.integrations.auth import IntegrationAuthError
-from app.runtime_network import replay_bridge_control_plane_url, replay_bridge_ws_url
+from app.runtime_network import replay_bridge_control_plane_url, replay_bridge_ws_url, replay_bridge_gateway_url
+from app.services.replay_bridge_gateway import proxy_socket, serve_socket, install_bridge_log_redaction
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    if embedded_maintenance_monitor is not None:
-        embedded_maintenance_monitor.start()
-    if embedded_node_monitor is not None:
-        embedded_node_monitor.start()
-    for worker in embedded_workers:
-        worker.start_background()
+    started = []
     try:
+        services = [(performance_publisher, "start"), (performance_consumer, "start"),
+                    (embedded_node_runtime, "start"), (embedded_scheduler_service, "start"),
+                    (embedded_maintenance_monitor, "start"), (embedded_node_monitor, "start")]
+        services.extend((worker, "start_background") for worker in embedded_workers)
+        for service, method in services:
+            if service is not None:
+                getattr(service, method)()
+                started.append(service)
         yield
     finally:
-        for worker in embedded_workers:
-            worker.stop()
-        if embedded_node_monitor is not None:
-            embedded_node_monitor.stop()
-        if embedded_maintenance_monitor is not None:
-            embedded_maintenance_monitor.stop()
+        errors = []
+        for service in reversed(started):
+            try:
+                service.stop()
+            except Exception as exc:
+                errors.append(exc)
+                logging.getLogger(__name__).exception("Application service failed to stop")
+        if errors:
+            raise errors[0]
 
 
 app = FastAPI(
@@ -141,6 +162,7 @@ replay_bridge_client_token = os.getenv("LYRA_REPLAY_BRIDGE_CLIENT_TOKEN", "").st
 process_role = os.getenv("LYRA_PROCESS_ROLE", "api").strip().lower() or "api"
 production_mode = os.getenv("LYRA_MODE", "production").strip().lower() == "production"
 configure_structured_logging()
+install_bridge_log_redaction()
 request_logger = logging.getLogger("lyra.http")
 _CORRELATION_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
@@ -185,10 +207,11 @@ async def require_api_token(request: Request, call_next):
         "/docs",
         "/openapi.json",
     } or request.url.path.startswith("/ui/")
-    if request.url.path.startswith("/api/internal/replay-bridge/"):
+    if request.url.path.startswith(("/api/internal/replay-bridge/", "/api/internal/device-monitor/")):
         response = await call_next(request)
-        if request.method not in {"GET", "HEAD", "OPTIONS"} and response.status_code < 400:
-            record_audit_event(
+        if (request.method not in {"GET", "HEAD", "OPTIONS"} and response.status_code < 400
+                and request.url.path not in {"/api/internal/device-monitor/report", "/api/internal/device-monitor/state"}):
+            await run_in_threadpool(record_audit_event,
                 platform_database,
                 configured_audit_log_path(),
                 {
@@ -208,7 +231,7 @@ async def require_api_token(request: Request, call_next):
             return Response(content='{"detail":"Unauthorized load node"}', status_code=401, media_type="application/json")
         response = await call_next(request)
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
-            record_audit_event(
+            await run_in_threadpool(record_audit_event,
                 platform_database,
                 configured_audit_log_path(),
                 {
@@ -223,7 +246,7 @@ async def require_api_token(request: Request, call_next):
     if request.url.path.startswith("/api/integrations/v1/"):
         response = await call_next(request)
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
-            record_audit_event(
+            await run_in_threadpool(record_audit_event,
                 platform_database,
                 configured_audit_log_path(),
                 {
@@ -246,7 +269,7 @@ async def require_api_token(request: Request, call_next):
         return Response(content='{"detail":"Unauthorized"}', status_code=401, media_type="application/json")
     response = await call_next(request)
     if is_mutation:
-        record_audit_event(
+        await run_in_threadpool(record_audit_event,
             platform_database,
             configured_audit_log_path(),
             {
@@ -323,9 +346,26 @@ if not configured_database_url:
 platform_database = Database(platform_db_path, configured_database_url)
 platform_database.initialize_schema()
 performance_ingest_store = PerformanceIngestStore(platform_database)
-execution_queue = PersistentExecutionQueue(platform_database)
+performance_spool = performance_publisher = performance_consumer = None
+if process_role == "api" and performance_delivery_enabled():
+    performance_spool = PerformanceSpool(spool_path("api:" + socket.gethostname()))
+    performance_publisher = SpoolPublisher(performance_spool, performance_broker_url())
+    performance_consumer_mode = os.getenv("LYRA_PERFORMANCE_CONSUMER", "process").strip().lower()
+    if performance_consumer_mode == "embedded":
+        performance_consumer = PerformanceConsumer(performance_ingest_store, performance_broker_url())
+    elif performance_consumer_mode == "process":
+        performance_consumer = consumer_process_service(performance_spool.path.parent / "logs")
+    elif performance_consumer_mode != "external":
+        raise ValueError("LYRA_PERFORMANCE_CONSUMER must be process, external or embedded")
+execution_queue = PersistentExecutionQueue(platform_database,
+    enqueue_mode="scheduler" if os.getenv("LYRA_EXECUTION_DISPATCH", "poll").strip().lower() == "central" else "poll")
 execution_node_registry = ExecutionNodeRegistry(platform_database)
 execution_node_id = ExecutionNodeRegistry.default_node_id()
+execution_dispatch_mode = os.getenv("LYRA_EXECUTION_DISPATCH", "poll").strip().lower()
+if execution_dispatch_mode not in {"poll", "central"}:
+    raise RuntimeError("LYRA_EXECUTION_DISPATCH must be central or poll")
+if execution_dispatch_mode == "central":
+    configure_gateway(DeviceGateway(execution_queue, execution_node_id, adb_service.adb_path))
 test_runner = TestRunner(
     adb_service=adb_service,
     database=platform_database,
@@ -363,7 +403,10 @@ replay_bridge_hub = replay_bridge_for_process(
     worker_mode=os.getenv("LYRA_WORKER_MODE", "embedded"),
     control_plane_url=replay_bridge_control_plane_url(),
     worker_token=worker_token,
+    gateway_url=replay_bridge_gateway_url(),
 )
+if replay_bridge_gateway_url():
+    replay_bridge_gateway = replay_bridge_hub
 recording_root = artifact_root / "recordings"
 chaos_recording_adapter = ChaosRecordingAdapter(recording_root)
 chaos_topology_runtime = ChaosTopologyRuntime(unreal_config, adb_service, replay_bridge_hub)
@@ -406,6 +449,7 @@ input_recording_service = InputRecordingService(
     evidence_root=artifact_root / "replay_runs",
     replay_bridge_hub=replay_bridge_hub,
 )
+input_recording_service = recording_control_for_process(input_recording_service)
 test_catalog_service = TestCatalogService(
     adb_service=adb_service,
     recording_service=input_recording_service,
@@ -524,9 +568,11 @@ def create_execution_worker(
 
 
 embedded_workers: list[ExecutionWorker] = []
+embedded_node_runtime: NodeRuntime | None = None
+embedded_scheduler_service: SchedulerService | None = None
 embedded_node_monitor: ExecutionNodeMonitor | None = None
 embedded_maintenance_monitor: ExecutionMaintenanceMonitor | None = None
-if os.getenv("LYRA_WORKER_MODE", "embedded").strip().lower() == "embedded":
+if os.getenv("LYRA_WORKER_MODE", "embedded").strip().lower() == "embedded" and execution_dispatch_mode == "poll":
     worker_count = max(1, min(int(os.getenv("LYRA_EMBEDDED_WORKERS", "2")), 64))
     if worker_count == 1:
         embedded_workers = [create_execution_worker(worker_role="all")]
@@ -559,7 +605,39 @@ if os.getenv("LYRA_WORKER_MODE", "embedded").strip().lower() == "embedded":
     )
 
 
+def execution_broker_url():
+    value = os.getenv("LYRA_EXECUTION_BROKER_URL", "").strip() or os.getenv("AGENT_BROKER_URL", "").strip()
+    if not value:
+        raise RuntimeError("Central dispatch requires LYRA_EXECUTION_BROKER_URL (or AGENT_BROKER_URL)")
+    return value
+
+
+def create_node_runtime(worker_count=None):
+    count = worker_count or max(1, min(int(os.getenv("LYRA_EMBEDDED_WORKERS", "2")), 1024))
+    return NodeRuntime(execution_queue, execution_node_registry, adb_service, node_id=execution_node_id,
+        broker_url=execution_broker_url(), artifact_root=artifact_root, worker_count=count,
+        execution_kinds=create_execution_worker(worker_role="executor")._handlers,
+        coordinator_kinds=create_execution_worker(worker_role="coordinator")._handlers,
+        coordinator_slots=max(1, min(int(os.getenv("LYRA_COORDINATOR_WORKERS", "1")), count - 1)))
+
+
+def create_scheduler_service():
+    return SchedulerService(CentralScheduler(execution_queue), ExecutionPublisher(execution_broker_url()),
+        reconcilers=(ci_pipeline_service.reconcile_execution_jobs, load_testing_service.reconcile_execution_jobs))
+
+
+if os.getenv("LYRA_WORKER_MODE", "embedded").strip().lower() == "embedded" and execution_dispatch_mode == "central":
+    embedded_node_runtime = create_node_runtime()
+    embedded_scheduler_service = create_scheduler_service()
+
+
+@app.exception_handler(DeviceAccessDenied)
+async def device_access_denied(_request: Request, exc: DeviceAccessDenied):
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
 app.include_router(create_system_router(adb_service, unreal_service, execution_node_registry))
+app.include_router(create_device_health_router(execution_node_registry, worker_token=worker_token, require_token=production_mode))
 app.include_router(
     create_replay_bridge_rpc_router(
         replay_bridge_gateway,
@@ -669,7 +747,47 @@ def get_agent_investigation(
 
 @app.post("/api/perf/batch", status_code=202)
 def ingest_performance_batch(payload: PerfBatch):
+    if performance_spool is not None:
+        try:
+            return performance_spool.accept_batch(payload)
+        except BufferError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
     return performance_ingest_store.ingest(payload)
+
+
+@app.get("/api/perf/delivery")
+def performance_delivery_status():
+    return {
+        "transport": "mq" if performance_spool is not None else "direct",
+        "api_spool": performance_spool.status() if performance_spool else None,
+        "publisher_error": performance_publisher.last_error if performance_publisher else None,
+        "publisher": performance_publisher.status() if performance_publisher else None,
+        "consumer": performance_consumer.status() if performance_consumer else None,
+    }
+
+
+@app.get("/api/perf/sessions/{session_id}/delivery")
+def worker_performance_delivery_status(session_id: str):
+    return performance_ingest_store.worker_delivery_status(session_id)
+
+
+@app.get("/api/perf/sessions/{session_id}/worker-batches")
+def recent_worker_performance_batches(session_id: str, limit: int = Query(default=20, ge=1, le=100),
+                                      cursor: str | None = Query(default=None, max_length=2048),
+                                      received_after: str | None = Query(default=None, max_length=64),
+                                      received_before: str | None = Query(default=None, max_length=64)):
+    try:
+        return performance_ingest_store.worker_batches_page(session_id, limit=limit, cursor=cursor,
+            received_after=received_after, received_before=received_before)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/perf/sessions/{session_id}/archives")
+def worker_performance_archives(session_id: str):
+    return {"session_id": session_id, "archives": performance_ingest_store.worker_archives(session_id)}
 
 
 @app.get("/api/database/health")
@@ -778,12 +896,10 @@ async def replay_bridge_websocket(websocket: WebSocket, device_id: str):
         if not matches_any_api_token((api_token, admin_token, replay_bridge_client_token), supplied):
             await websocket.close(code=1008, reason="Unauthorized")
             return
-    connection = await replay_bridge_gateway.attach(device_id, websocket)
-    try:
-        while True:
-            replay_bridge_gateway.ingest(connection, await websocket.receive_text())
-    except WebSocketDisconnect:
-        replay_bridge_gateway.detach(connection)
+    if replay_bridge_gateway_url():
+        await proxy_socket(websocket, device_id, replay_bridge_gateway_url())
+    else:
+        await serve_socket(replay_bridge_gateway, websocket, device_id)
 
 
 @app.get("/api/replay-bridge/devices")

@@ -59,6 +59,18 @@ class RequirementQuestionPolicy:
         text = f"{question.question} {question.reason}".strip()
         related_oracles = self._related_oracles(question, semantic)
 
+        # Product ambiguities may mention initial state, APIs or timeouts. Those
+        # words must not dismiss a missing rule or a conflict as implementation detail.
+        if question.gap_type == "product_decision" or question.domain_rule_refs:
+            return (
+                QuestionResolution(
+                    question_id=question.question_id, disposition="BLOCKING_PRODUCT_DECISION",
+                    reason="该缺口或规则冲突会改变产品预期，必须由需求方确认。",
+                    evidence_refs=question.domain_rule_refs,
+                ),
+                "product_decision",
+            )
+
         if self._asks_relational_precision(text) and related_oracles:
             oracle = related_oracles[0]
             return (

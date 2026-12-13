@@ -215,7 +215,8 @@ class FakePreparedBridge(FakeReplayBridge):
 class FakeAutonomousReplayBridge(FakeReplayBridge):
     def events_since(self, device_id, received_at):
         return [
-            {"event": "load_bot_started", "received_at": received_at},
+            {"event": "load_bot_started", "received_at": received_at,
+             "detail": "native_tree=/ShooterCore/Bot/BT/BT_Lyra_Shooter_Bot.BT_Lyra_Shooter_Bot; execution=PlayerController"},
             {
                 "event": "load_bot_fire_input",
                 "action_index": 7,
@@ -1860,6 +1861,31 @@ class LoadTestingTests(unittest.TestCase):
         self.assertEqual(command["action"], "start_load_bot")
         self.assertEqual(command["options"]["ready_timeout_seconds"], 17)
         self.assertEqual(command["options"]["preferred_combat_distance"], 1200)
+        runtime.stop_all()
+
+    def test_autonomous_combat_rejects_legacy_client_before_counting_players(self) -> None:
+        root = Path(self.temp.name)
+        executable = root / "LegacyLyraClient.exe"
+        executable.touch()
+        payload = scenario_payload("unreal_headless")
+        payload["behavior_mode"] = "autonomous_combat"
+        payload["actors"] = [{"name": "combat", "behavior": [{"action": "autonomous_combat"}]}]
+        payload["runtime"] = {"executable": str(executable)}
+        bridge = FakeAutonomousReplayBridge()
+        bridge.events_since = lambda _device, received: [
+            {"event": "load_bot_started", "detail": "legacy state machine", "received_at": received},
+        ]
+        runtime = LocalLoadNodeRuntime(
+            root / "legacy-combat", LoadScenarioDefinition.model_validate(payload),
+            spawn=lambda *_args, **_kwargs: FakeProcess(), bridge=bridge,
+            bridge_ws_url="ws://127.0.0.1:18080/api/replay-bridge/ws",
+        )
+        runtime.set_target(1)
+        runtime.sample(1)
+        sample = runtime.sample(1)
+        self.assertEqual(sample.active_users, 0)
+        self.assertEqual(sample.failure_count, 1)
+        self.assertIn("legacy combat driver", sample.node_metrics["bot_failure_details"][0]["detail"])
         runtime.stop_all()
 
     def test_runtime_failure_settles_current_and_future_phases(self) -> None:

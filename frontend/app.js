@@ -118,6 +118,12 @@ const els = {
   testDesignForm: document.querySelector("#testDesignForm"),
   testDesignTitleInput: document.querySelector("#testDesignTitleInput"),
   testDesignContentInput: document.querySelector("#testDesignContentInput"),
+  testDesignGameIdInput: document.querySelector("#testDesignGameIdInput"),
+  testDesignGameVersionInput: document.querySelector("#testDesignGameVersionInput"),
+  testDesignGameModeInput: document.querySelector("#testDesignGameModeInput"),
+  testDesignRuleSourceInput: document.querySelector("#testDesignRuleSourceInput"),
+  testDesignRulesInput: document.querySelector("#testDesignRulesInput"),
+  testDesignRulesConfirmedInput: document.querySelector("#testDesignRulesConfirmedInput"),
   testDesignPlatformInput: document.querySelector("#testDesignPlatformInput"),
   testDesignConcurrencyInput: document.querySelector("#testDesignConcurrencyInput"),
   testDesignTokenBudgetInput: document.querySelector("#testDesignTokenBudgetInput"),
@@ -675,6 +681,8 @@ function statusText(status) {
     not_run: "未执行",
     running: "运行中",
     queued: "排队",
+    dispatch_pending: "等待节点接管",
+    recovering: "设备隔离恢复中",
     operation_queued: "后台排队中",
     waiting_case_review: "等待用例评审",
     case_design_completed: "用例评审完成",
@@ -2058,7 +2066,8 @@ async function openArtifact(artifactPath, button) {
   }
 }
 
-function renderDevices(devices) {
+function renderDevices(devices, updateSelection = true) {
+  if (updateSelection) lastDeviceHealthDevices = devices;
   els.deviceCount.textContent = devices.length + 2;
   const androidHtml = devices.length
     ? devices
@@ -2068,6 +2077,7 @@ function renderDevices(devices) {
         <strong>${escapeHtml(device.model)}</strong>
         <span>${escapeHtml(device.id)}</span><br />
         <span>Android ${escapeHtml(device.android_version)} / ${escapeHtml(device.state)} / ${escapeHtml(device.source)}</span>
+        ${deviceHealthHtml(device)}
       </article>
     `,
         )
@@ -2086,6 +2096,8 @@ function renderDevices(devices) {
       </article>
     `;
   els.deviceList.innerHTML = androidHtml + windowsHtml;
+
+  if (!updateSelection) return;
 
   const preferredDevice = devices.find((device) => device.source === "adb" && device.state === "device");
   if (preferredDevice) {
@@ -3313,6 +3325,9 @@ function renderTestDesignJob(job) {
   const reviewIssues = job.result?.review?.issues || [];
   latestTestDesignReviewIssues = reviewIssues;
   const resolutions = job.result?.requirement_review?.resolutions || [];
+  const gameDomain = job.result?.test_knowledge?.game_domain || {};
+  const domainRules = gameDomain.rules || [];
+  const domainWarnings = gameDomain.warnings || [];
   const automaticResolutions = resolutions.filter((item) => item.disposition?.startsWith("AUTO_RESOLVED") || item.disposition === "DISMISSED_LOW_VALUE");
   const staleRequirementReview = job.status === "WAITING_REQUIREMENT_CONFIRMATION" && !job.result?.semantic_requirement;
   els.testDesignJobStatus.textContent = `${statusText(job.status)} · ${percent}%`;
@@ -3327,6 +3342,7 @@ function renderTestDesignJob(job) {
       ${Object.keys(job.result?.unit_failures || {}).length ? `<div class="agent-validation-errors"><strong>失败 Unit</strong><ul>${Object.entries(job.result.unit_failures).map(([unit, reason]) => `<li>${escapeHtml(unit)}：${escapeHtml(reason)}</li>`).join("")}</ul></div>` : ""}
       <ol class="test-design-checkpoints">${checkpoints.map((item) => `<li><b>${escapeHtml(item.step_name)}</b><span>${escapeHtml(item.status)}${item.step_name?.startsWith("llm_call:") ? ` · ${Number(item.payload?.charged_tokens || 0).toLocaleString()} token${item.payload?.error_category ? ` · ${escapeHtml(item.payload.error_category)}` : ""}` : ""}</span></li>`).join("")}</ol>
       ${automaticResolutions.length ? `<details class="test-design-artifact" open><summary>自动消解了 ${automaticResolutions.length} 个非产品问题</summary><ul>${automaticResolutions.map((item) => `<li><b>${escapeHtml(item.question_id)}</b> · ${escapeHtml(item.disposition)}：${escapeHtml(item.reason)}${item.evidence_refs?.length ? `<small>证据：${item.evidence_refs.map(escapeHtml).join("、")}</small>` : ""}</li>`).join("")}</ul></details>` : ""}
+      ${domainRules.length || domainWarnings.length ? `<details class="test-design-artifact"><summary>玩法规则参考 · ${domainRules.length} 条</summary>${domainWarnings.map((warning) => `<p>${escapeHtml(warning)}</p>`).join("")}<ul>${domainRules.map((rule) => `<li><b>${escapeHtml(rule.title)}</b><p>${escapeHtml(rule.text)}</p><small>${escapeHtml(rule.source)} · 修订 ${escapeHtml(rule.revision)}</small></li>`).join("")}</ul></details>` : ""}
       ${reviewIssues.length ? `<div class="agent-validation-errors"><strong>独立 Reviewer：${reviewIssues.length} 个问题</strong><ul>${reviewIssues.map((issue) => `<li>${escapeHtml(issue.case_id || "全局")} · ${escapeHtml(issue.issue_type)}：${escapeHtml(issue.message)}</li>`).join("")}</ul></div>` : ""}
     </article>`;
   renderTestDesignConfirmations(job);
@@ -3409,6 +3425,7 @@ function renderTestDesignCase(record, reviewIssues = []) {
   return `<article class="test-design-case-card">
     <header><label><input type="checkbox" data-test-design-case-select value="${escapeHtml(value.case_id)}" /><span></span></label><div><strong>${escapeHtml(value.title)}</strong><small>${escapeHtml(value.case_id)} · ${escapeHtml(value.source_unit_id)}</small></div><span class="status ${statusClass(value.review_status)}">${escapeHtml(statusText(value.review_status))}</span></header>
     <p>${escapeHtml(value.objective)}</p>
+    ${(value.domain_rule_evidence || []).length ? `<details><summary>本用例采用的玩法规则</summary><ul>${value.domain_rule_evidence.map((rule) => `<li>${escapeHtml(rule.text)}<small>${escapeHtml(rule.source)} · 修订 ${escapeHtml(rule.revision)}</small></li>`).join("")}</ul></details>` : ""}
     <ol>${steps.map((step) => `<li>${escapeHtml(step.action)}${step.expected?.length ? `<em> → ${escapeHtml(step.expected.join("；"))}</em>` : ""}</li>`).join("")}</ol>
     ${issues.length ? `<div class="agent-validation-errors"><strong>独立审查问题</strong><ul>${issues.map((issue) => `<li>${escapeHtml(issue.severity)} · ${escapeHtml(issue.issue_type)}：${escapeHtml(issue.message)}${issue.evidence_refs?.length ? `（${issue.evidence_refs.map(escapeHtml).join("、")}）` : ""}</li>`).join("")}</ul></div>` : ""}
     <footer><span>${escapeHtml(value.priority)} · ${escapeHtml(value.case_type)} · v${Number(value.version || 1)}</span><span>执行驱动候选：<b>${escapeHtml(route.decision || "未路由")}</b></span><button class="secondary-button compact-button" type="button" data-edit-design-case="${escapeHtml(value.case_id)}">修改用例</button>${nextAction}</footer>
@@ -6019,6 +6036,23 @@ els.testDesignProviderInput?.addEventListener("change", () => {
 
 els.testDesignForm?.addEventListener("submit", async (event) => {
   event.preventDefault();
+  const gameScope = {
+    game_id: els.testDesignGameIdInput.value.trim(),
+    version: els.testDesignGameVersionInput.value.trim(),
+    mode: els.testDesignGameModeInput.value.trim(),
+  };
+  const ruleText = els.testDesignRulesInput.value.trim();
+  const ruleSource = els.testDesignRuleSourceInput.value.trim();
+  if (ruleText && (!gameScope.game_id || !gameScope.version || !ruleSource || !els.testDesignRulesConfirmedInput.checked)) {
+    alert("请填写游戏、版本及规则来源，并确认补充规则适用于本次测试。");
+    return;
+  }
+  const ruleDocuments = ruleText ? ruleText.split(/\n\s*\n/).filter((text) => text.trim()).map((text, index) => ({
+    rule_id: `request-rule-${index + 1}`, rule_key: `request-rule-${index + 1}`,
+    title: `补充规则 ${index + 1}`, text: text.trim(), source: ruleSource, revision: ruleSource,
+    game_id: gameScope.game_id, versions: [gameScope.version], modes: [gameScope.mode || "*"],
+    status: "approved", source_kind: "product_rule",
+  })) : [];
   const llm = persistAgentLlmConfig();
   if (!llm.api_key) {
     alert("请配置测试用例生成使用的 LLM API Key。");
@@ -6045,6 +6079,8 @@ els.testDesignForm?.addEventListener("submit", async (event) => {
       body: JSON.stringify({
         title: els.testDesignTitleInput.value,
         content: els.testDesignContentInput.value,
+        game_scope: gameScope,
+        game_rule_documents: ruleDocuments,
         source_type: "text",
         target_platforms: els.testDesignPlatformInput.value.split(",").map((item) => item.trim()).filter(Boolean),
         generation_policy: {

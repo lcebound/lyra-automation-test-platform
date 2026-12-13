@@ -38,7 +38,7 @@ class AgentConnectionTests(unittest.TestCase):
         self.assertTrue(result["connected"])
         request.assert_called_once_with(
             "GET", "http://agent.test:8090/readyz",
-            headers={"Authorization": "Bearer test-private-token"}, timeout=2.0,
+            headers={"Authorization": "Bearer test-private-token"}, timeout=2.0, trust_env=False,
         )
         self.assertNotIn("test-private-token", str(result))
         self.assertNotIn("agent.test", str(result))

@@ -3,8 +3,13 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from app.database import Database
+from pymysql.err import OperationalError as MysqlOperationalError
+from sqlalchemy.exc import OperationalError
+
+from app.database import Database, DatabaseConnection
 from app.services.adb import AdbService
 from app.services.adb import AndroidDevice
 from app.services.execution_nodes import ExecutionNodeRegistry
@@ -20,6 +25,15 @@ from app.services.telemetry import job_id_var, request_id_var, trace_id_var
 
 
 class PersistentExecutionQueueTests(unittest.TestCase):
+    def test_supervisor_snapshot_skips_payload_parsing(self):
+        job = self.enqueue("supervisor-lightweight")
+        with patch.object(self.queue, "_job_from_row", side_effect=AssertionError("parsed full job")):
+            result = self.queue.get_many([job["id"]], supervisor_only=True)[job["id"]]
+        self.assertEqual(result["status"], "queued")
+        self.assertNotIn("payload", result)
+        self.assertNotIn("execution_receipt", result)
+        self.assertFalse(result["cancel_requested"])
+
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.database = Database.for_sqlite(Path(self.temp_dir.name) / "queue.db")
@@ -45,6 +59,22 @@ class PersistentExecutionQueueTests(unittest.TestCase):
         self.assertEqual(second["id"], first["id"])
         self.assertTrue(second["idempotent_replay"])
         self.assertEqual(self.queue.list()["total"], 1)
+
+    def test_get_many_uses_one_query_and_preserves_decoded_jobs(self) -> None:
+        from sqlalchemy import event
+        first, second = self.enqueue("batch-a"), self.enqueue("batch-b")
+        statements = []
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+        event.listen(self.database.engine, "before_cursor_execute", capture)
+        try:
+            jobs = self.queue.get_many([first["id"], second["id"], first["id"], "missing"])
+            self.assertEqual(self.queue.get_many([]), {})
+        finally:
+            event.remove(self.database.engine, "before_cursor_execute", capture)
+        self.assertEqual(set(jobs), {first["id"], second["id"]})
+        self.assertEqual(jobs[first["id"]]["payload"], {"key": "batch-a"})
+        self.assertEqual(len(statements), 1)
 
     def test_request_and_trace_ids_are_persisted_and_restored_for_worker(self) -> None:
         request_token = request_id_var.set("request-123")
@@ -88,6 +118,143 @@ class PersistentExecutionQueueTests(unittest.TestCase):
         self.queue.complete(first["id"], "worker-a", {"ok": True})
         next_job = self.queue.claim("worker-b", {"test"})
         self.assertEqual(next_job["id"], second["id"])
+
+    def test_losing_claim_race_does_not_delete_winning_workers_device_lock(self) -> None:
+        first = self.enqueue("race-winner")
+        second = self.enqueue("race-waiter")
+        with self.database.connect() as conn:
+            stale_candidate = conn.execute("SELECT * FROM execution_jobs WHERE id = ?", (first["id"],)).fetchone()
+        winner = self.queue.claim("winning-worker", {"test"})
+        original_execute = DatabaseConnection.execute
+
+        def stale_reads(connection, sql, parameters=None):
+            # Both losing SELECTs happened before the winner committed. The INSERT
+            # sees its unique resource claim and must preserve that worker's lock.
+            if "SELECT j.* FROM execution_jobs AS j" in sql:
+                return SimpleNamespace(fetchall=lambda: [stale_candidate])
+            if "SELECT target_id FROM execution_resource_claims" in sql:
+                return SimpleNamespace(fetchone=lambda: None)
+            return original_execute(connection, sql, parameters)
+
+        with patch.object(DatabaseConnection, "execute", new=stale_reads):
+            self.assertIsNone(self.queue.claim("losing-worker", {"test"}))
+        with self.database.connect() as conn:
+            claims = conn.execute("SELECT * FROM execution_resource_claims WHERE job_id = ?", (first["id"],)).fetchall()
+        self.assertEqual(len(claims), 1)
+        self.assertEqual(claims[0]["worker_id"], "winning-worker")
+        self.assertIsNone(self.queue.claim("third-worker", {"test"}))
+        self.queue.complete(first["id"], "winning-worker", fencing_token=winner["fencing_token"])
+        self.assertEqual(self.queue.claim("third-worker", {"test"})["id"], second["id"])
+
+    def test_deadlock_retries_whole_claim_and_completion_transactions(self) -> None:
+        job = self.enqueue("transaction-retry")
+        original_execute = DatabaseConnection.execute
+        remaining = {"claim": 1, "complete": 1}
+
+        def inject_after_write(connection, sql, parameters=None):
+            result = original_execute(connection, sql, parameters)
+            operation = ("claim" if "SET status = 'running'" in sql else
+                         "complete" if "SET status = ?, result = ?" in sql else "")
+            if remaining.get(operation, 0):
+                remaining[operation] -= 1
+                raise OperationalError(sql, parameters, MysqlOperationalError(1213, "injected deadlock"))
+            return result
+
+        # Keep real SQLite transactions for checking rollback and persisted state;
+        # only the retry policy sees MySQL, while connections keep SQLite SQL.
+        proxy = SimpleNamespace(dialect="mysql", connect=self.database.connect)
+        with patch.object(self.queue, "database", proxy), patch.object(DatabaseConnection, "execute", new=inject_after_write), patch("app.storage.transaction_retry.time.sleep"):
+            claimed = self.queue.claim("retry-worker", {"test"})
+            self.queue.complete(job["id"], "retry-worker", {"ok": True}, fencing_token=claimed["fencing_token"])
+        self.assertEqual(claimed["attempt"], 1)
+        self.assertEqual(self.queue.transaction_retry_counts, {"claim": 1, "complete": 1})
+        self.assertEqual(self.queue.get(job["id"])["status"], "passed")
+        with self.database.connect() as conn:
+            self.assertEqual(conn.execute("SELECT * FROM execution_resource_claims").fetchall(), [])
+
+    def test_deadlock_retry_is_bounded_and_other_database_errors_propagate(self) -> None:
+        for dialect, code, expected_attempts in (("mysql", 1213, 5), ("mysql", 2013, 1), ("sqlite", 1213, 1)):
+            with self.subTest(dialect=dialect, code=code):
+                proxy = SimpleNamespace(dialect=dialect, connect=self.database.connect)
+                error = OperationalError("SELECT", {}, MysqlOperationalError(code, "injected failure"))
+                with patch.object(self.queue, "database", proxy), patch.object(DatabaseConnection, "execute", side_effect=error) as execute, patch("app.storage.transaction_retry.time.sleep"):
+                    with self.assertRaises(OperationalError):
+                        self.queue.claim("retry-worker", {"test"})
+                self.assertEqual(execute.call_count, expected_attempts)
+
+    def test_device_sync_deadlock_rolls_back_and_retries_the_complete_batch(self) -> None:
+        registry = ExecutionNodeRegistry(self.database)
+        registry.register("sync-node")
+        devices = [AndroidDevice(f"sync-device-{i}", "Synthetic", "14", "device", "adb") for i in range(2)]
+        original_execute = DatabaseConnection.execute
+        injected = False
+
+        def inject_after_insert(connection, sql, parameters=None):
+            nonlocal injected
+            result = original_execute(connection, sql, parameters)
+            if not injected and "INSERT INTO devices" in sql:
+                injected = True
+                raise OperationalError(sql, parameters, MysqlOperationalError(1213, "injected deadlock"))
+            return result
+
+        proxy = SimpleNamespace(dialect="mysql", connect=self.database.connect)
+        with patch.object(registry, "database", proxy), patch.object(DatabaseConnection, "execute", new=inject_after_insert), patch("app.storage.transaction_retry.time.sleep"):
+            self.assertEqual(registry.sync_android_devices("sync-node", devices), 2)
+        self.assertEqual(registry.transaction_retry_counts, {"sync_android_devices": 1})
+        self.assertEqual({device["id"] for device in registry.list_devices()}, {device.id for device in devices})
+
+    def test_repeated_device_sync_preserves_unchanged_job_assignment(self) -> None:
+        registry = ExecutionNodeRegistry(self.database)
+        registry.register("stable-node")
+        device = AndroidDevice("stable-device", "Synthetic", "14", "device", "adb")
+        registry.sync_android_devices("stable-node", [device])
+        job = self.enqueue("stable-job", target=device.id)
+        with self.database.connect() as conn:
+            conn.execute("UPDATE execution_jobs SET updated_at = ?, scheduler_reason = ? WHERE id = ?",
+                         ("2026-01-01T00:00:00+00:00", "original assignment", job["id"]))
+        original_execute = DatabaseConnection.execute
+        job_updates = []
+
+        def capture_updates(connection, sql, parameters=None):
+            if "UPDATE execution_jobs" in sql:
+                job_updates.append(sql)
+            return original_execute(connection, sql, parameters)
+
+        with patch.object(DatabaseConnection, "execute", new=capture_updates):
+            registry.sync_android_devices("stable-node", [device])
+        self.assertEqual(job_updates, [])
+        unchanged = self.queue.get(job["id"])
+        self.assertEqual(unchanged["updated_at"], "2026-01-01T00:00:00+00:00")
+        self.assertEqual(unchanged["scheduler_reason"], "original assignment")
+        registry.register("replacement-node")
+        registry.sync_android_devices("replacement-node", [device])
+        self.assertEqual(self.queue.get(job["id"])["assigned_node_id"], "stable-node")
+        registry.request_device_transfer(device.id, "replacement-node")
+        self.assertTrue(registry.release_transferred_device(device.id, "stable-node"))
+        registry.sync_android_devices("replacement-node", [device])
+        self.assertEqual(self.queue.get(job["id"])["assigned_node_id"], "replacement-node")
+
+    def test_expired_claim_cleanup_preserves_a_concurrently_renewed_claim(self) -> None:
+        job = self.enqueue("renewed-claim")
+        claimed = self.queue.claim("claim-owner", {"test"})
+        with self.database.connect() as conn:
+            conn.execute("UPDATE execution_resource_claims SET expires_at = ? WHERE job_id = ?",
+                         ("2000-01-01T00:00:00+00:00", job["id"]))
+        original_execute = DatabaseConnection.execute
+
+        def renew_before_delete(connection, sql, parameters=None):
+            if "DELETE FROM execution_resource_claims WHERE target_id = ? AND expires_at < ?" in sql:
+                original_execute(connection, "UPDATE execution_resource_claims SET expires_at = ? WHERE target_id = ?",
+                                 ("2999-01-01T00:00:00+00:00", parameters[0]))
+            return original_execute(connection, sql, parameters)
+
+        with patch.object(DatabaseConnection, "execute", new=renew_before_delete):
+            self.assertEqual(self.queue.recover_expired(), 0)
+        with self.database.connect() as conn:
+            claims = conn.execute("SELECT * FROM execution_resource_claims WHERE job_id = ?", (job["id"],)).fetchall()
+        self.assertEqual(len(claims), 1)
+        self.assertEqual(claims[0]["worker_id"], "claim-owner")
+        self.queue.complete(job["id"], "claim-owner", fencing_token=claimed["fencing_token"])
 
     def test_different_windows_roles_can_run_concurrently(self) -> None:
         client = self.enqueue("client", "windows_client", "local-windows-client")

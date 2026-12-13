@@ -12,6 +12,24 @@ from app.services.observability import platform_readiness, prometheus_metrics
 
 
 class ObservabilityTests(unittest.TestCase):
+    def test_stage_summary_preserves_histogram_bounds_and_failure_outcomes(self):
+        from unittest.mock import patch
+        from app.services import telemetry
+        metrics = telemetry.RuntimeMetrics()
+        metrics.observe("unrelated", 1)
+        metrics.observe("lyra_pipeline_stage_seconds", .02, stage="commit", outcome="ok")
+        metrics.observe("lyra_pipeline_stage_seconds", .04, stage="commit", outcome="ok")
+        with patch.object(telemetry, "runtime_metrics", metrics), \
+             patch.object(telemetry.time, "perf_counter", side_effect=[0, .1]):
+            with self.assertRaises(RuntimeError):
+                with telemetry.measure_stage("commit"):
+                    raise RuntimeError("failed")
+        summary = {row["outcome"]: row for row in metrics.stage_summary()}
+        self.assertEqual(summary["ok"]["count"], 2)
+        self.assertAlmostEqual(summary["ok"]["mean_seconds"], .03)
+        self.assertEqual(summary["ok"]["p95_upper_bound_seconds"], .05)
+        self.assertEqual(summary["error"]["count"], 1)
+
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         root = Path(self.temp_dir.name)

@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from functools import lru_cache
 
 from LyraTestAgent.tools.testspec import TestSpec
 from LyraTestAgent.tools.execution_plan import strip_cpp_comments
@@ -14,8 +15,11 @@ from LyraTestAgent.tools.semantic_resolver import (
     negative_semantics,
     semantic_keys,
 )
-from LyraTestAgent.tools.test_ir import owning_test_class, parse_test_classes
-from LyraTestAgent.tools.cpp_value_flow import api_evidence
+from LyraTestAgent.tools.test_ir import owning_test_class, parse_test_classes, matching_brace
+from LyraTestAgent.tools.cpp_value_flow import (
+    api_evidence, local_helper_bodies, reachable_helper_code, observation_code,
+    assertion_expressions, observed_expression,
+)
 
 
 @dataclass(frozen=True)
@@ -50,6 +54,8 @@ class RequirementBinding:
     no_op_reason: str = ""
     api_bindings: list[ApiBinding] = field(default_factory=list)
     checkpoint_after: str = ""
+    fixture_id: str = ""
+    fixture_revision: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -68,6 +74,8 @@ class RequirementBinding:
             "no_op_reason": self.no_op_reason,
             "api_bindings": [item.to_dict() for item in self.api_bindings],
             "checkpoint_after": self.checkpoint_after,
+            "fixture_id": self.fixture_id,
+            "fixture_revision": self.fixture_revision,
         }
 
 
@@ -85,6 +93,7 @@ class ImplementationSpec:
     references: list[dict[str, str]] = field(default_factory=list)
     generation_attempts: int = 0
     validation_feedback: list[str] = field(default_factory=list)
+    semantic_review: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -100,6 +109,7 @@ class ImplementationSpec:
             "references": self.references,
             "generation_attempts": self.generation_attempts,
             "validation_feedback": self.validation_feedback,
+            "semantic_review": self.semantic_review,
         }
 
     @classmethod
@@ -120,6 +130,8 @@ class ImplementationSpec:
                 binding_kind=str(item.get("binding_kind") or "api"),
                 no_op_reason=str(item.get("no_op_reason") or ""),
                 checkpoint_after=str(item.get("checkpoint_after") or ""),
+                fixture_id=str(item.get("fixture_id") or ""),
+                fixture_revision=str(item.get("fixture_revision") or ""),
                 api_bindings=[
                     ApiBinding(
                         owner=str(entry.get("owner") or ""),
@@ -139,6 +151,7 @@ class ImplementationSpec:
         ]
         return cls(
             status=str(value.get("status") or "blocked"),
+            semantic_review=dict(value.get("semantic_review") or {}),
             strategy=str(value.get("strategy") or "none"),
             reference_file=str(value.get("reference_file") or ""),
             reference_method=str(value.get("reference_method") or ""),
@@ -215,6 +228,8 @@ def build_implementation_spec(
         options.sort(
             key=lambda item: (
                 len(item["violations"]),
+                not bool(item["bindings"][binding_index].api_bindings
+                         or item["bindings"][binding_index].binding_kind == "no_op"),
                 len(item["extras"]),
                 0 if item in selected else 1,
                 0 if item["candidate"].get("cloneable") else 1,
@@ -671,10 +686,15 @@ def _bind_requirements(
 ) -> list[RequirementBinding]:
     body = reference["method_body"]
     class_text = reference["class_text"]
+    type_context = str(reference.get("support_text") or "") + "\n" + class_text
     setup_text = str(reference.get("setup_text") or "")
+    helpers = _reference_helpers(type_context)
+    reference_sources = [source for source in related_sources
+                         if source.get("origin") != "reference_file_local"
+                         or source.get("header") == reference.get("file")]
     bindings: list[RequirementBinding] = []
     for requirement_id, phase, requirement in requirements:
-        searchable_text = class_text if phase == "arrange" else body + ("\n" + setup_text if phase == "act" else "")
+        searchable_text = reachable_helper_code(setup_text, helpers) if phase == "arrange" else body + ("\n" + setup_text if phase == "act" else "")
         searchable = searchable_text.lower()
         keys = _positive_semantics(requirement)
         negative_keys = _negative_semantics(requirement)
@@ -691,6 +711,8 @@ def _bind_requirements(
             for key in keys:
                 if key not in missing and not _has_assertion_oracle(body, key):
                     missing.append(f"oracle:{key}")
+            if not _assertion_matches_requested_change(body, requirement):
+                missing.append("oracle:requested_state_change")
         if count is not None and count > 1:
             count_patterns = (
                 rf"(?:<|<=|==)\s*{count}\b",
@@ -714,7 +736,10 @@ def _bind_requirements(
                 evidence.append("harness:no_fatal_log")
             else:
                 missing.append("unclassified_requirement")
-        sources = _source_bindings(keys, related_sources)
+        active_code = setup_text if phase == "arrange" else body
+        active_code = reachable_helper_code(active_code, helpers)
+        sources = _source_bindings(keys, reference_sources, active_code, phase=phase,
+                                   type_context=type_context, requirement=requirement)
         api_bindings = [
             ApiBinding(
                 owner=item["symbol"], method=function.split("(", 1)[0].strip().split()[-1],
@@ -747,19 +772,63 @@ def _bind_requirements(
     return bindings
 
 
-def _source_bindings(keys: list[str], related_sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _source_bindings(
+    keys: list[str], related_sources: list[dict[str, Any]], active_code: str = "",
+    *, phase: str = "act", type_context: str = "",
+    requirement: str = "",
+) -> list[dict[str, Any]]:
     selected: list[dict[str, Any]] = []
     terms = {term.lower() for key in keys for term in SEMANTIC_TERMS[key]}
+    helpers = _reference_helpers(type_context)
+    code = observation_code(active_code)
+    expressions = assertion_expressions(code)
     for source in related_sources:
         callable_values = source.get("callable_functions") if "callable_functions" in source else source.get("functions", [])
-        functions = [str(value) for value in callable_values or []]
+        functions = [str(value) for value in callable_values or []
+                     if _reference_call_has_owner(str(value), str(source.get("symbol") or ""),
+                                                  code, type_context, related_sources)]
+        if phase == "act":
+            role_map = source.get("capabilities") or {}
+            if role_map:
+                allowed = {function for key in keys for function in (role_map.get(key) or {}).get("act", [])}
+                functions = [function for function in functions if function in allowed]
+            else:
+                functions = [function for function in functions
+                             if any(term.isascii() and term.replace(" ", "") in function.lower()
+                                    for term in terms)]
+        elif phase == "assert":
+            role_map = source.get("capabilities") or {}
+            if role_map:
+                allowed = {function for key in keys for function in (role_map.get(key) or {}).get("assert", [])}
+                functions = [function for function in functions if function in allowed]
+            # A mixed predicate may mention ammo while observing a timer, or
+            # mention damage while only checking permission. Bind the resource
+            # being asserted, rather than borrowing its neighboring condition.
+            lowered = requirement.lower()
+            if any(term in lowered for term in ("生命", "血", "health")):
+                functions = [function for function in functions if "health" in function.lower()]
+            elif any(term in lowered for term in ("弹药", "弹匣", "ammo", "magazine")):
+                if role_map:
+                    resource_functions = set((role_map.get("ammo") or {}).get("assert", []))
+                    functions = [function for function in functions if function in resource_functions]
+                else:
+                    functions = [function for function in functions if any(term in function.lower() for term in ("ammo", "magazine"))]
+            functions = [function for function in functions if any(
+                (set(keys) & set(_positive_semantics(expression)) or any(
+                    re.search(pattern, "ASSERT_THAT(" + expression + ")", re.I)
+                    for key in keys for pattern in _preferred_evidence_patterns(key, "assert")
+                )) and any(observed_expression(operand, [function], set(), helpers, set())
+                           for operand in _requested_observation_operands(expression, requirement))
+                for position, expression in expressions
+            )]
         focused = " ".join(
             [str(source.get("symbol") or ""), str(source.get("header") or ""), *functions]
         ).lower()
-        if not terms or any(term in focused for term in terms):
+        if (not terms or any(term in focused for term in terms) or phase == "assert"
+                or set(keys) & set(source.get("capabilities") or {})):
             symbol = str(source.get("symbol") or "")
             header = str(source.get("header") or "")
-            if symbol and header:
+            if symbol and header and functions:
                 selected.append({
                     "symbol": symbol, "header": header, "functions": functions,
                     "access_by_function": {
@@ -769,6 +838,52 @@ def _source_bindings(keys: list[str], related_sources: list[dict[str, Any]]) -> 
                     "source_revision": str(source.get("source_revision") or ""),
                 })
     return selected[:4]
+
+
+def _reference_call_has_owner(
+    function: str, owner: str, code: str, type_context: str, sources: list[dict[str, Any]],
+) -> bool:
+    """Accept a supported receiver declaration, never guess an owner by name alone."""
+    types = _reference_receiver_types(type_context)
+    parents = {str(source.get("symbol") or ""): str(source.get("parent") or "") for source in sources}
+
+    def compatible(receiver: str) -> bool:
+        seen = set()
+        while receiver and receiver not in seen:
+            if receiver == owner:
+                return True
+            seen.add(receiver)
+            receiver = parents.get(receiver, "")
+        return False
+
+    pattern = r"\b([A-Za-z_]\w*)\s*(->|::|\.)\s*" + re.escape(function) + r"\s*(?:<[^;{}()]+>)?\s*\("
+    for match in re.finditer(pattern, code):
+        receiver, operator = match.groups()
+        if compatible(receiver if operator == "::" else types.get(receiver, "")):
+            return True
+    return False
+
+
+@lru_cache(maxsize=64)
+def _reference_helpers(context: str) -> dict[str, str]:
+    return local_helper_bodies(context)
+
+
+@lru_cache(maxsize=64)
+def _reference_receiver_types(type_context: str) -> dict[str, str]:
+    context = observation_code(type_context)
+    types: dict[str, str] = {}
+    for pattern in (
+        r"\b([A-Za-z_]\w*)\s*[*&]\s*([A-Za-z_]\w*)",
+        r"\bT(?:ObjectPtr|WeakObjectPtr|UniquePtr|SharedPtr|StrongObjectPtr)\s*<\s*([A-Za-z_]\w*)\s*>\s*([A-Za-z_]\w*)",
+    ):
+        for match in re.finditer(pattern, context):
+            declared, variable = match.groups()
+            if variable in types and types[variable] != declared:
+                types[variable] = ""  # Ambiguous/shadowed receiver.
+            else:
+                types[variable] = declared
+    return types
 
 
 def _reference_candidates(project_root: Path, similar_tests: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -788,12 +903,14 @@ def _reference_candidates(project_root: Path, similar_tests: list[dict[str, Any]
             method_match = re.search(r"\bTEST_METHOD\s*\(\s*" + re.escape(method) + r"\s*\)", text)
             classes = parse_test_classes(text)
             class_info = owning_test_class(classes, method_match.start() if method_match else 0)
+            first_class = min((int(item.get("start") or 0) for item in classes), default=0)
             candidates.append(
                 {
                     "file": relative,
                     "method": method,
                     "method_body": method_body,
                     "class_text": str(class_info.get("class_text") or text),
+                    "support_text": text[:first_class],
                     "setup_text": str(class_info.get("setup_text") or ""),
                     "macro": str(class_info.get("macro") or ""),
                     "fixture": str(class_info.get("base_fixture") or class_info.get("class_name") or ""),
@@ -818,15 +935,7 @@ def _first_test_method(text: str) -> str:
 
 
 def _matching_brace(text: str, open_index: int) -> int:
-    depth = 0
-    for index in range(open_index, len(text)):
-        if text[index] == "{":
-            depth += 1
-        elif text[index] == "}":
-            depth -= 1
-            if depth == 0:
-                return index
-    return -1
+    return matching_brace(text, open_index)
 
 
 def _positive_semantics(text: str) -> list[str]:
@@ -852,16 +961,48 @@ def _forbidden_violations(forbidden: list[str], text: str) -> list[str]:
 
 
 def _has_assertion_oracle(method_body: str, key: str) -> bool:
-    code = strip_cpp_comments(method_body)
-    for line in code.splitlines():
-        if not re.search(r"\b(?:ASSERT_THAT|TestTrue|TestFalse|TestEqual|EXPECT_[A-Z_]+)\s*\(", line):
-            continue
-        if first_matching_term(line, key):
+    code = observation_code(method_body)
+    for _, expression in assertion_expressions(code):
+        if first_matching_term(expression, key):
             return True
-        if key == "damage" and re.search(r"Health\s*<|<\s*(?:Starting|Initial).*Health", line, flags=re.I):
+        if key == "damage" and re.search(r"Health\s*<|<\s*(?:Starting|Initial).*Health", expression, flags=re.I):
             return True
     preferred = _preferred_evidence_patterns(key, "assert")
     return any(re.search(pattern, code, flags=re.I) for pattern in preferred)
+
+
+def _assertion_matches_requested_change(body: str, requirement: str) -> bool:
+    """Permission checks cannot stand in for an observed resource decrease."""
+    lowered = requirement.lower()
+    decreasing = any(term in lowered for term in ("下降", "减少", "小于", "decrease", "reduced", "less than"))
+    if not decreasing:
+        return True
+    resource = (r"[A-Za-z_]*health[A-Za-z_]*" if any(term in lowered for term in ("生命", "血", "health"))
+                else r"[A-Za-z_]*(?:ammo|magazine)[A-Za-z_]*" if any(term in lowered for term in ("弹药", "弹匣", "ammo", "magazine"))
+                else "")
+    if not resource:
+        return True
+    for _, expression in assertion_expressions(observation_code(body)):
+        # Require a comparison of the actual resource, not an assertion message
+        # or a CanCauseDamage permission predicate. Unsupported forms stay gaps.
+        if re.search(resource + r"\s*(?:\([^;]*?\))?\s*<(?![<=])", expression, re.I):
+            return True
+    return False
+
+
+def _requested_observation_operands(expression: str, requirement: str) -> list[str]:
+    """Tie a decreasing resource to its own comparison operand, not a neighbor."""
+    lowered = requirement.lower()
+    if not any(term in lowered for term in ("下降", "减少", "小于", "decrease", "reduced", "less than")):
+        return [expression]
+    resource = (r"[A-Za-z_]*health[A-Za-z_]*" if any(term in lowered for term in ("生命", "血", "health"))
+                else r"[A-Za-z_]*(?:ammo|magazine)[A-Za-z_]*" if any(term in lowered for term in ("弹药", "弹匣", "ammo", "magazine"))
+                else "")
+    if not resource:
+        return [expression]
+    return [match.group(1) for match in re.finditer(
+        r"(" + resource + r"\s*(?:\([^;<>]*?\))?)\s*<(?![<=])", expression, re.I,
+    )]
 
 
 def _extract_count(text: str) -> int | None:

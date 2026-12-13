@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,7 @@ from LyraTestAgent.tools.api_capabilities import select_allowed_api_sources
 from LyraTestAgent.tools.implementation_spec import (
     ImplementationSpec,
     build_implementation_spec,
+    requirements_for_testspec,
 )
 from LyraTestAgent.tools.plan_verifier import verify_execution_plan
 from LyraTestAgent.tools.requirement_contract import RequirementContract, compile_requirement_contracts
@@ -117,7 +119,7 @@ class ImplementationPlan:
     blockers: list[str] = field(default_factory=list)
     required_gates: list[str] = field(default_factory=list)
     implementation_spec: dict[str, Any] = field(default_factory=dict)
-    schema_version: int = 3
+    schema_version: int = 4
     mode: str = EXPLORATORY_MODE
     planning_status: str = PLAN_EXPLORATION_REQUIRED
     generation_strategy: str = "exploratory_synthesis"
@@ -131,6 +133,7 @@ class ImplementationPlan:
     constraints: dict[str, Any] = field(default_factory=dict)
     plan_verification: dict[str, Any] = field(default_factory=dict)
     capability_assets: dict[str, Any] = field(default_factory=dict)
+    fixture_selection: dict[str, Any] = field(default_factory=dict)
 
     @property
     def ready(self) -> bool:
@@ -163,6 +166,7 @@ class ImplementationPlan:
             "constraints": self.constraints,
             "plan_verification": self.plan_verification,
             "capability_assets": self.capability_assets,
+            "fixture_selection": self.fixture_selection,
         }
 
     @classmethod
@@ -193,6 +197,7 @@ class ImplementationPlan:
             constraints=dict(value.get("constraints") or {}),
             plan_verification=dict(value.get("plan_verification") or {}),
             capability_assets=dict(value.get("capability_assets") or {}),
+            fixture_selection=dict(value.get("fixture_selection") or {}),
         )
 
 
@@ -204,19 +209,35 @@ def build_implementation_plan(
     capability_asset_search: dict[str, Any] | None = None,
 ) -> ImplementationPlan:
     from LyraTestAgent.tools.capability_assets import compose_capability_assets
+    from LyraTestAgent.tools.reference_dependencies import reference_api_sources
+    from LyraTestAgent.tools.fixture_library import select_fixture, apply_fixture_bindings
 
     contracts = compile_requirement_contracts(testspec)
+    fixture_selection = select_fixture(testspec)
     asset_composition = compose_capability_assets(
         [item.to_dict() for item in contracts],
-        list((capability_asset_search or {}).get("candidates") or []),
+        [item for item in (capability_asset_search or {}).get("candidates", []) if item.get("role") != "fixture"],
     ) if capability_asset_search is not None else {}
+    if capability_asset_search is not None:
+        asset_composition["reference_dependencies"] = list(capability_asset_search.get("reference_dependencies") or [])
     reference = _best_reference(project_root, similar_tests)
-    legacy_spec = build_implementation_spec(testspec, project_root, similar_tests, related_sources)
+    dependencies = reference_api_sources(project_root, similar_tests)
+    indexed_dependencies = [source for source in dependencies if source.get("origin") != "reference_file_local"]
     allowed_sources, hints = select_allowed_api_sources(
-        related_sources,
+        [*related_sources, *indexed_dependencies],
         [(item.requirement_id, item.phase, item.goal) for item in contracts],
+        indexed_limit=max(12, len(related_sources) + len(indexed_dependencies)),
     )
+    for source in dependencies:
+        if (fixture_selection.get("status") != "selected"
+                and source.get("origin") == "reference_file_local" and not any(
+            item["symbol"] == source["symbol"] for item in allowed_sources
+        )):
+            allowed_sources.append(source)
+    legacy_spec = build_implementation_spec(testspec, project_root, similar_tests, allowed_sources)
+    legacy_spec = apply_fixture_bindings(legacy_spec, fixture_selection, requirements_for_testspec(testspec))
     evidence, candidates = _capability_evidence(contracts, allowed_sources, hints, legacy_spec)
+    evidence.extend(_fixture_evidence(fixture_selection))
     _merge_verified_capabilities(contracts, allowed_sources, evidence, candidates)
     nodes, edges, gaps = _execution_graph(contracts, legacy_spec, candidates, evidence, bool(reference))
     asset_ids_by_requirement: dict[str, list[str]] = {}
@@ -237,7 +258,7 @@ def build_implementation_plan(
     if all_resolved:
         mode = GROUNDED_MODE
         planning_status = PLAN_READY
-        generation_strategy = "verified_reference_clone" if legacy_spec.status == "executable" else "grounded_synthesis"
+        generation_strategy = "grounded_synthesis"
         summary = (
             "已形成单步或组合式证据执行图，可进入代码生成。"
             if generation_strategy == "grounded_synthesis"
@@ -256,6 +277,13 @@ def build_implementation_plan(
         generation_strategy = "none"
         summary = "没有找到可探索的源码、API 或参考测试证据。"
         blockers = [gap.message for gap in gaps] or ["源码与参考测试均未提供候选能力。"]
+
+    if fixture_selection["status"] != "selected":
+        planning_status = PLAN_CAPABILITY_GAP
+        generation_strategy = "none"
+        summary = "预定义夹具不可用：" + fixture_selection["reason"]
+        blockers.insert(0, summary)
+        gaps.append(EvidenceGap(gap_id="GAP-FIXTURE", requirement_id="", kind="fixture_contract", message=summary))
 
     reference_files = list(dict.fromkeys(
         [str(item.get("file") or "") for item in legacy_spec.references if item.get("file")]
@@ -290,8 +318,13 @@ def build_implementation_plan(
             "forbidden_behaviors": list(testspec.forbidden_behaviors),
             "target_module": testspec.target_module,
         },
-        plan_verification=plan_verification.to_dict(),
+        plan_verification={**plan_verification.to_dict(), **(
+            {"status": "fail", "valid": False,
+             "issues": [*plan_verification.to_dict()["issues"], {"code": "fixture_contract_missing", "message": summary}]}
+            if fixture_selection["status"] != "selected" else {}
+        )},
         capability_assets=asset_composition,
+        fixture_selection=fixture_selection,
     )
 
 
@@ -301,6 +334,18 @@ def promote_plan_with_bindings(
 ) -> ImplementationPlan:
     """Promote exploration output after generated bindings pass API validation."""
     current = plan if isinstance(plan, ImplementationPlan) else ImplementationPlan.from_dict(plan)
+    from LyraTestAgent.tools.fixture_library import load_fixture
+
+    if current.fixture_selection:
+        load_fixture(current.fixture_selection)
+        covered = current.fixture_selection.get("covered_requirements", {})
+        for binding in implementation_spec.bindings:
+            if binding.requirement_id in covered or binding.binding_kind == "fixture":
+                if (binding.binding_kind != "fixture" or binding.requirement_id not in covered
+                        or binding.phase != "arrange" or binding.functions or binding.api_bindings
+                        or binding.fixture_id != current.fixture_selection["fixture_id"]
+                        or binding.fixture_revision != current.fixture_selection["revision"]):
+                    raise ValueError("Generated bindings do not match the predefined fixture contract")
     by_requirement = {item.requirement_id: item for item in implementation_spec.bindings}
     evidence = [dict(item) for item in current.evidence]
     for binding in implementation_spec.bindings:
@@ -470,7 +515,8 @@ def _capability_evidence(
     binding_by_id = {item.requirement_id: item for item in legacy_spec.bindings}
     for contract in contracts:
         binding = binding_by_id.get(contract.requirement_id)
-        if binding and binding.status == "bound":
+        if (binding and binding.status == "bound" and binding.binding_kind != "fixture"
+                and (binding.api_bindings or binding.binding_kind == "no_op")):
             evidence_id = _stable_id("reference", contract.requirement_id, binding.reference_file, binding.reference_method)
             evidence.append(CapabilityEvidence(
                 evidence_id=evidence_id,
@@ -493,11 +539,38 @@ def _capability_evidence(
                 confidence=0.95,
                 status="reference_verified",
             ))
+            # Execution nodes verify an exact owner/function/role tuple. Generic
+            # method evidence cannot establish that tuple for a typed binding.
+            for atomic in binding.api_bindings:
+                declaration = source_by_symbol.get(atomic.owner, {})
+                if (atomic.method not in declaration.get("functions", [])
+                        or atomic.header != declaration.get("header")
+                        or atomic.access in {"private", "protected"}):
+                    continue
+                atomic_id = _stable_id("reference_api", contract.requirement_id,
+                                       binding.reference_file, atomic.owner, atomic.signature)
+                evidence.append(CapabilityEvidence(
+                    evidence_id=atomic_id, requirement_id=contract.requirement_id,
+                    kind="reference_api_call", level="reference_verified",
+                    source=binding.reference_file, symbol=atomic.owner,
+                    function=atomic.signature, role=_role(contract.phase),
+                    confidence=0.95, detail=binding.reference_method,
+                ))
+                candidates.append(CapabilityCandidate(
+                    candidate_id=_stable_id("candidate", contract.requirement_id, atomic.owner, atomic.signature),
+                    requirement_id=contract.requirement_id, role=_role(contract.phase),
+                    symbol=atomic.owner, function=atomic.signature, header=atomic.header,
+                    evidence_ids=[atomic_id], confidence=0.95, status="reference_verified",
+                ))
         for hinted in hints_by_id.get(contract.requirement_id, {}).get("candidates", []) or []:
             symbol = str(hinted.get("symbol") or "")
             source = source_by_symbol.get(symbol, {})
             for function_value in hinted.get("functions", []) or []:
                 function = str(function_value)
+                # Accessors are useful dependencies, but must not outrank a
+                # declared command when selecting a gameplay action hypothesis.
+                confidence = 0.65 if (contract.phase == "act"
+                    and "primary_functions" in hinted and function not in hinted["primary_functions"]) else 0.9
                 evidence_id = _stable_id("source", contract.requirement_id, symbol, function)
                 evidence.append(CapabilityEvidence(
                     evidence_id=evidence_id,
@@ -508,7 +581,7 @@ def _capability_evidence(
                     symbol=symbol,
                     function=function,
                     role=_role(contract.phase),
-                    confidence=0.9,
+                    confidence=confidence,
                     detail="API catalog capability matched and declaration is present.",
                 ))
                 candidates.append(CapabilityCandidate(
@@ -519,7 +592,7 @@ def _capability_evidence(
                     function=function,
                     header=str(source.get("header") or hinted.get("include") or ""),
                     evidence_ids=[evidence_id],
-                    confidence=0.9,
+                    confidence=confidence,
                     status="source_verified",
                 ))
         # Requirement-focused retrieval supplies hypotheses for unseen behaviors;
@@ -665,7 +738,7 @@ def _execution_graph(
         bound = binding_resolved or registry_verified
         operator_type = {"arrange": "setup", "act": "command", "assert": "observer"}[contract.phase]
         operator_nodes: list[ExecutionNode] = []
-        if binding_resolved and binding and binding.binding_kind == "no_op":
+        if binding_resolved and binding and binding.binding_kind in {"no_op", "fixture"}:
             operator_nodes.append(ExecutionNode(
                 node_id=f"OP-{contract.requirement_id}-SETUP-1",
                 requirement_id=contract.requirement_id,
@@ -677,7 +750,9 @@ def _execution_graph(
                 effects=[f"prepared:{contract.requirement_id}"],
                 evidence_ids=[item.evidence_id for item in evidence if item.requirement_id == contract.requirement_id],
                 status="resolved",
-                binding_kind="no_op",
+                binding_kind=binding.binding_kind,
+                symbol=binding.fixture_id,
+                function=binding.fixture_revision,
                 no_op_reason=binding.no_op_reason,
             ))
         else:
@@ -766,6 +841,9 @@ def _binding_is_resolved(binding: Any) -> bool:
     if not binding or str(getattr(binding, "status", "")) != "bound":
         return False
     kind = str(getattr(binding, "binding_kind", "api") or "api")
+    if kind == "fixture":
+        return (binding.phase == "arrange" and bool(binding.fixture_id and binding.fixture_revision)
+                and not binding.functions and not binding.api_bindings)
     if kind == "no_op":
         return (
             str(getattr(binding, "phase", "")) == "arrange"
@@ -777,6 +855,17 @@ def _binding_is_resolved(binding: Any) -> bool:
         item.owner and item.signature and item.header and item.access not in {"private", "protected"}
         for item in atomic
     )
+
+
+def _fixture_evidence(selection: dict[str, Any]) -> list[CapabilityEvidence]:
+    if selection.get("status") != "selected":
+        return []
+    return [CapabilityEvidence(
+        evidence_id=_stable_id("fixture", rid, selection["revision"]), requirement_id=rid,
+        kind="predefined_fixture", level="template_defined", source="config/fixtures.json",
+        symbol=selection["fixture_id"], function=selection["revision"], role="setup", confidence=1.0,
+        detail=json.dumps(selection, ensure_ascii=False),
+    ) for rid in selection.get("covered_requirements", {})]
 
 
 def _best_reference(project_root: Path, similar_tests: list[dict[str, Any]]) -> dict[str, Any] | None:

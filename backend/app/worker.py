@@ -9,6 +9,8 @@ from app.main import (
     artifact_root,
     ci_pipeline_service,
     create_execution_worker,
+    create_node_runtime,
+    execution_dispatch_mode,
     execution_node_id,
     execution_node_registry,
     execution_queue,
@@ -18,6 +20,16 @@ from app.services.execution_nodes import ExecutionMaintenanceMonitor, ExecutionN
 
 
 def main() -> None:
+    if execution_dispatch_mode == "central":
+        runtime = create_node_runtime(max(1, min(int(os.getenv("LYRA_EXTERNAL_WORKERS", "2")), 1024)))
+        runtime.start()
+        try:
+            runtime.stop_event.wait()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            runtime.stop()
+        return
     execution_queue.recover_expired()
     ci_pipeline_service.reconcile_execution_jobs()
     load_testing_service.reconcile_execution_jobs()

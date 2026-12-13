@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import signal
-import subprocess
+from app.services.device_access import subprocess
 import threading
 import time
 import uuid
@@ -240,6 +240,7 @@ class AutomationService:
         job_queue: PersistentExecutionQueue | None = None,
         execution_drivers: ExecutionDriverRegistry | None = None,
         report_root: Path | None = None,
+        restore_runs: bool = True,
     ) -> None:
         self.config = config
         self.adb_service = adb_service
@@ -249,8 +250,8 @@ class AutomationService:
         self.report_root = report_root
         self._lock = threading.RLock()
         self.store = RuntimeStore(database or db_path) if (database or db_path) else None
-        restored_runs = self.store.load("automation_run") if self.store else []
-        restored_builds = self.store.load("buildgraph_run") if self.store else []
+        restored_runs = self.store.load("automation_run") if self.store and restore_runs else []
+        restored_builds = self.store.load("buildgraph_run") if self.store and restore_runs else []
         recover_interrupted = job_queue is None
         self.runs = {
             run.id: run

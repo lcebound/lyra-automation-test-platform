@@ -662,10 +662,15 @@ class ChaosAssertionEvaluator:
                         raise TimeoutError("observation window ended before any sample was collected")
                     if window and self.clock() > deadline:
                         raise TimeoutError("observation deadline exceeded")
+                    query_started = self.clock()
                     state = self.bridge.query_state(
                         node.bridge_device_id, [assertion.metric.split(".", 1)[0]],
                         timeout_seconds=min(1.0, max(0.001, deadline - self.clock())) if window else 1.0,
                     )
+                    state = {**state, "observation": {
+                        "query_latency_ms": max(0.0, (self.clock() - query_started) * 1000),
+                        "scope": "game_state_query_round_trip",
+                    }}
                     if continuous and stop_event is not None and stop_event.is_set():
                         if entry.get("last"):
                             continue  # Do not classify a post-restoration response as a fault sample.

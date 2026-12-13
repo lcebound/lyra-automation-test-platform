@@ -17,8 +17,10 @@ _ROLE_FOR_PHASE = {"arrange": "fixture", "act": "command", "assert": "observer"}
 
 def retrieve_capability_assets(
     query: str, project_root: Path, method_index_path: Path, *, limit: int = 16,
+    similar_tests: list[dict[str, Any]] | None = None,
+    include_fixtures: bool = False,
 ) -> dict[str, Any]:
-    """Retrieve source-backed fragments independently of whole-test clone eligibility."""
+    """Retrieve business fragments; historical fixtures are an offline opt-in."""
     if not method_index_path.is_file():
         return {"candidates": [], "rejection_reasons": ["method_index_missing"], "evidence_refs": []}
     intent = analyze_intent(query)
@@ -26,6 +28,19 @@ def retrieve_capability_assets(
     supporting = {"inventory"} if requested & {"weapon_fire", "ammo"} else set()
     if "jump" in requested:
         supporting.add("movement")
+    if similar_tests is None:
+        from LyraTestAgent.tools.test_retriever import retrieve_similar_tests
+
+        similar_tests = retrieve_similar_tests(
+            query, method_index_path.with_name("platform_test_cases.jsonl"),
+            method_index_path=method_index_path, limit=8,
+        )
+    seeds = {
+        (str((test.get("implementation") or {}).get("file") or ""),
+         str((test.get("implementation") or {}).get("run_filter") or "")):
+        test.get("retrieval") or {}
+        for test in similar_tests
+    }
     ranked: list[tuple[int, dict[str, Any]]] = []
     rejected: list[str] = []
     for line in method_index_path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -38,10 +53,14 @@ def retrieve_capability_assets(
             continue
         if not isinstance(method, dict) or bool((method.get("quality") or {}).get("placeholder")):
             continue
+        seed = seeds.get((str(method.get("file") or ""), str(method.get("run_filter") or "")), {})
+        parent_confidence = float(seed.get("confidence") or seed.get("score") or 0.0)
         for asset in extract_method_assets(project_root, method):
+            if asset["role"] == "fixture" and not include_fixtures:
+                continue
             keys = set(asset["semantic_keys"])
             matched = keys & (requested | (supporting if asset["role"] == "fixture" else set()))
-            if not matched:
+            if not matched and parent_confidence < 0.16:
                 continue
             if asset["role"] == "command" and keys & set(intent.forbidden_keys):
                 rejected.append(f"{asset['asset_id']}:forbidden_command")
@@ -51,16 +70,38 @@ def retrieve_capability_assets(
                 continue
             asset["matched_semantics"] = sorted(matched)
             asset["unrequested_semantics"] = sorted(keys - requested - supporting)
-            score = 10 * len(matched) - len(asset["unrequested_semantics"])
+            asset["parent_retrieval"] = dict(seed)
+            score = 10 * len(matched) - len(asset["unrequested_semantics"]) + 5 * parent_confidence
             if asset["role"] == "observer":
                 score += 2
             ranked.append((score, asset))
     ranked.sort(key=lambda item: (item[0], item[1]["asset_id"]), reverse=True)
-    candidates = [asset for _, asset in ranked[:max(0, limit)]]
+    # Reserve each role and behavior before filling by score. Otherwise many
+    # near-identical observer snippets can evict every setup or action.
+    candidates: list[dict[str, Any]] = []
+    for role in ("fixture", "command", "observer"):
+        buckets = sorted(requested) or [""]
+        for key in buckets:
+            asset = next((asset for _, asset in ranked if asset["role"] == role
+                          and (not key or key in asset["matched_semantics"])), None)
+            if asset and asset not in candidates:
+                candidates.append(asset)
+    candidates.extend(asset for _, asset in ranked if asset not in candidates)
+    candidates = candidates[:max(0, limit)]
+    contexts = {}
+    for asset in candidates:
+        key = (asset["source_file"], asset["run_filter"])
+        if key not in contexts:
+            contexts[key] = {"source_file": key[0], "run_filter": key[1],
+                             "source_sha256": asset["source_sha256"],
+                             "context": asset.pop("dependency_context", {})}
+        else:
+            asset.pop("dependency_context", None)
     return {
         "candidates": candidates,
         "rejection_reasons": sorted(set(rejected)),
         "evidence_refs": [asset["asset_id"] for asset in candidates],
+        "reference_dependencies": list(contexts.values()),
     }
 
 
@@ -78,7 +119,7 @@ def extract_method_assets(project_root: Path, method: dict[str, Any]) -> list[di
     setup = str((ir.get("setup") or {}).get("text") or "")
     fragments: list[tuple[str, str]] = []
     if setup and setup in source:
-        fragments.append(("fixture", setup[:2400]))
+        fragments.append(("fixture", setup))
     for statement in _statements(body):
         if _ASSERTION.search(statement):
             fragments.append(("observer", statement))
@@ -105,6 +146,8 @@ def extract_method_assets(project_root: Path, method: dict[str, Any]) -> list[di
             "verification_level": "source_indexed",
             "composition_ready": False,
             "requires_context": True,
+            "source_line": source.count("\n", 0, source.find(snippet)) + 1,
+            "dependency_context": ir.get("dependencies") or {},
         })
     return assets
 
@@ -159,12 +202,27 @@ def compose_capability_assets(requirements: list[dict[str, Any]], assets: list[d
 def _statements(body: str) -> list[str]:
     # Only extract complete, bounded statements. Control-flow dependencies remain
     # explicit in requires_context; these fragments are never pasted into a test.
+    from LyraTestAgent.tools.cpp_value_flow import observation_code
+
     result: list[str] = []
+    code = observation_code(body)
+    assertion_spans = []
+    for match in _ASSERTION.finditer(code):
+        depth, end = 1, match.end()
+        while end < len(code) and depth:
+            depth += (code[end] == "(") - (code[end] == ")")
+            end += 1
+        tail = re.match(r"\s*;", code[end:])
+        if not depth and tail:
+            end += tail.end()
+            assertion_spans.append((match.start(), end))
+            result.append(body[match.start():end])
     for raw in body.split(";"):
         line = raw.rsplit("\n", 1)[-1].strip(" {}\t\r\n")
         if not line or len(line) > 600:
             continue
         statement = line + ";"
-        if statement in body:
+        offset = body.find(statement)
+        if offset >= 0 and not any(start <= offset < end for start, end in assertion_spans):
             result.append(statement)
     return result

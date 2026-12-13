@@ -70,6 +70,7 @@ class GroundingEvaluatorTests(unittest.TestCase):
                             "arrange": ["加载地图准备角色"],
                             "act": ["触发角色跳跃"],
                             "assert": ["跳跃后 IsFalling 返回 true"],
+                            "environment": {"map_directory": "/Game/Tests", "map_name": "TestMap"},
                         },
                         "expected_retrieval_semantics": ["jump"],
                     }

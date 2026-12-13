@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import shutil
 import os
-import subprocess
+from app.services.device_access import subprocess
 import tempfile
 import threading
 import time
@@ -126,6 +126,8 @@ class AdbService:
                 f"Android-Test-{device_id}",
                 "--always-on-top",
             ]
+            if os.getenv("LYRA_EXECUTION_DISPATCH", "poll") == "central":
+                command.append("--no-control")
             popen_options: dict = {
                 "stdin": subprocess.DEVNULL,
                 "stdout": subprocess.DEVNULL,

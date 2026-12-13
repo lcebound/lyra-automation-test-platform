@@ -108,6 +108,7 @@ class CiPipelineService:
         artifact_root: Path | None = None,
         visual_inspection_service: Any | None = None,
         terminal_result_sink: Any | None = None,
+        initialize_plans: bool = True,
     ) -> None:
         self.catalog_service = catalog_service
         self.db_path = db_path or catalog_service.db_path
@@ -128,7 +129,8 @@ class CiPipelineService:
         self._background_threads_guard = threading.Lock()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
-        self._seed_default_test_plans()
+        if initialize_plans:
+            self._seed_default_test_plans()
 
     def create_pipeline(self, payload: CiPipelineCreate, background: bool = True) -> dict:
         existing = self._get_by_external_id(payload.provider, payload.external_id)
@@ -1134,7 +1136,7 @@ class CiPipelineService:
         for row in rows:
             pipeline_id = row["id"]
             job = self.job_queue.get_by_key(self._execution_job_key(pipeline_id))
-            if job is not None and job["status"] in {"queued", "running"}:
+            if job is not None and job["status"] in {"queued", "dispatch_pending", "running", "recovering"}:
                 continue
             status = "canceled" if job is not None and job["status"] == "canceled" else "failed"
             detail = (

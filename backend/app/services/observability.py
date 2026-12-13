@@ -67,7 +67,7 @@ def prometheus_metrics(
         "# HELP lyra_execution_jobs Current execution jobs by status.",
         "# TYPE lyra_execution_jobs gauge",
     ]
-    for status in ("queued", "running", "passed", "failed", "canceled"):
+    for status in ("queued", "dispatch_pending", "running", "recovering", "passed", "failed", "canceled"):
         value = int((queue_stats.get("counts") or {}).get(status, 0))
         lines.append(f'lyra_execution_jobs{{status="{status}"}} {value}')
     lines.extend(

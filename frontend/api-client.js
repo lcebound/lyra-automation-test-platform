@@ -2,8 +2,10 @@
   "use strict";
   const TOKEN_KEY = "lyraTestPlatform.apiToken";
 
-  async function requestJson(baseUrl, path, options, retried = false) {
+  async function requestResponse(baseUrl, path, options, retried = false) {
     const requestOptions = { ...(options || {}) };
+    const promptForToken = requestOptions.promptForToken !== false;
+    delete requestOptions.promptForToken;
     if (!requestOptions.method || requestOptions.method.toUpperCase() === "GET") {
       requestOptions.cache = "no-store";
     }
@@ -19,11 +21,11 @@
     }
     if (response.status === 401) {
       sessionStorage.removeItem(TOKEN_KEY);
-      if (!retried) {
+      if (!retried && promptForToken) {
         const supplied = global.prompt("请输入 Lyra 平台 API Token（仅保存在当前浏览器会话）：", "");
         if (supplied?.trim()) {
           sessionStorage.setItem(TOKEN_KEY, supplied.trim());
-          return requestJson(baseUrl, path, options, true);
+          return requestResponse(baseUrl, path, options, true);
         }
       }
       throw new Error("API 未授权，需要有效的平台访问令牌。");
@@ -38,8 +40,16 @@
       }
       throw new Error(`HTTP ${response.status}${detail}`);
     }
-    return response.json();
+    return response;
   }
 
-  global.LyraApiClient = Object.freeze({ requestJson });
+  async function requestJson(baseUrl, path, options) {
+    return (await requestResponse(baseUrl, path, options)).json();
+  }
+
+  async function requestStream(baseUrl, path, options) {
+    return requestResponse(baseUrl, path, { ...options, promptForToken: false });
+  }
+
+  global.LyraApiClient = Object.freeze({ requestJson, requestStream });
 })(window);

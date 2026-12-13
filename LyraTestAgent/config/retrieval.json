@@ -1,0 +1,19 @@
+{
+  "mode": "auto",
+  "auto_rerank": true,
+  "embedding_model": "jinaai/jina-embeddings-v2-base-zh",
+  "embedding_max_tokens": 1024,
+  "chunk_overlap_tokens": 64,
+  "vector_path": "LyraTestAgent/indexes/qdrant",
+  "model_cache": "LyraTestAgent/indexes/models",
+  "candidate_limit": 30,
+  "rrf_k": 60,
+  "minimum_evidence_score": 0.12,
+  "dense_min_score": 0.20,
+  "source_dense_min_score": 0.35,
+  "reranker_model": "BAAI/bge-reranker-v2-m3-int8",
+  "reranker_candidates": 12,
+  "reranker_max_tokens": 384,
+  "reranker_min_score": -9.0,
+  "threads": 4
+}

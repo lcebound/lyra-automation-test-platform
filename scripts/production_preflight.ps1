@@ -47,7 +47,10 @@ function Test-LyraProductionConfiguration(
         if (-not $env:LYRA_NODE_ID) {
             throw 'Production workers require a stable, unique LYRA_NODE_ID.'
         }
-        if ($WorkerCount -lt 2) {
+        if ($WorkerCount -lt 1) {
+            throw 'Production workers require at least one execution slot.'
+        }
+        if ($WorkerCount -lt 2 -and $env:LYRA_EXECUTION_DISPATCH -ne 'central') {
             throw 'Production workers require at least two slots so coordinator jobs cannot starve executors.'
         }
     }

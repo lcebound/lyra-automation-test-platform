@@ -352,7 +352,10 @@ def replay_bridge_for_process(
     worker_mode: str,
     control_plane_url: str,
     worker_token: str,
+    gateway_url: str = "",
 ) -> ReplayBridgeHub | RemoteReplayBridgeHub:
+    if gateway_url:
+        return RemoteReplayBridgeHub(gateway_url, worker_token)
     if process_role.strip().lower() == "worker" and worker_mode.strip().lower() == "external":
         return RemoteReplayBridgeHub(control_plane_url, worker_token)
     return gateway

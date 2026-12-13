@@ -13,10 +13,12 @@ from typing import Any, Callable, Literal
 from sqlalchemy.exc import IntegrityError
 
 from app.database import Database, DatabaseConnection, DatabaseRow
-from app.services.telemetry import job_id_var, request_id_var, trace_id_var
+from app.services.telemetry import job_id_var, request_id_var, trace_id_var, measure_stage
+from app.services.execution_results import reconcile_execution_result
+from app.storage.transaction_retry import TransactionRetryTracker, retry_mysql_deadlock
 
 
-ExecutionJobStatus = Literal["queued", "running", "passed", "failed", "canceled"]
+ExecutionJobStatus = Literal["queued", "dispatch_pending", "running", "recovering", "passed", "failed", "canceled"]
 ExecutionHandler = Callable[[dict[str, Any], "ExecutionContext"], dict[str, Any] | None]
 
 
@@ -26,6 +28,14 @@ class ExecutionCancelled(RuntimeError):
 
 class RetryableExecutionError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class LeaseRenewal:
+    job_id: str
+    worker_id: str
+    fencing_token: int
+    assignment_version: int
 
 
 def target_resource_id(target_platform: str, target_id: str) -> str:
@@ -49,15 +59,19 @@ def node_scoped_resource_id(resource_id: str, node_id: str) -> str:
     return resource_id
 
 
-class PersistentExecutionQueue:
+class PersistentExecutionQueue(TransactionRetryTracker):
     """Database-backed dispatch queue with one active job per execution target."""
 
-    def __init__(self, database: Database, lease_seconds: int = 90) -> None:
+    def __init__(self, database: Database, lease_seconds: int = 90, *, enqueue_mode: str = "poll") -> None:
         self.database = database
+        if enqueue_mode not in {"poll", "scheduler"}:
+            raise ValueError("enqueue_mode must be poll or scheduler")
+        self.enqueue_mode = enqueue_mode
         self.lease_seconds = max(15, lease_seconds)
         self._recovery_interval_seconds = 5.0
         self._last_recovery_monotonic = 0.0
         self._recovery_guard = threading.Lock()
+        self._initialize_transaction_retries()
         self.database.initialize_schema()
 
     def enqueue(
@@ -144,12 +158,12 @@ class PersistentExecutionQueue:
               id, job_key, kind, target_platform, target_id,
               requested_target_id, assignment_policy, request_id, trace_id, payload,
               status, priority, attempt, max_attempts, lease_owner,
-              assigned_node_id, fencing_token, available_at,
+              assigned_node_id, fencing_token, dispatch_mode, available_at,
               lease_expires_at, heartbeat_at, cancel_requested, result,
               error, failure_class, scheduler_reason,
               created_at, updated_at, started_at, finished_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, '', ?,
-                      0, NULL, NULL, NULL, 0, '{}', '', '', ?, ?, ?, NULL, NULL)
+                      0, ?, NULL, NULL, NULL, 0, '{}', '', '', ?, ?, ?, NULL, NULL)
             """,
             (
                 job_id,
@@ -165,6 +179,7 @@ class PersistentExecutionQueue:
                 max(0, min(int(priority), 100)),
                 max(1, int(max_attempts)),
                 assigned_node_id,
+                self.enqueue_mode,
                 scheduler_reason,
                 now,
                 now,
@@ -186,6 +201,26 @@ class PersistentExecutionQueue:
         with self.database.connect() as conn:
             row = conn.execute("SELECT * FROM execution_jobs WHERE id = ?", (job_id,)).fetchone()
         return self._job_from_row(row) if row else None
+
+    def get_many(self, job_ids, *, supervisor_only=False) -> dict[str, dict[str, Any]]:
+        """Read supervisor snapshots in bounded batches instead of one transaction per child."""
+        ids = list(dict.fromkeys(job_ids))
+        result = {}
+        if not ids:
+            return result
+        with self.database.connect() as conn:
+            for start in range(0, len(ids), 256):
+                batch = ids[start:start + 256]
+                placeholders = ",".join("?" for _ in batch)
+                columns = "id, status, assignment_version, cancel_requested, lease_owner" if supervisor_only else "*"
+                for row in conn.execute(f"SELECT {columns} FROM execution_jobs WHERE id IN ({placeholders})", tuple(batch)).fetchall():
+                    if supervisor_only:
+                        value = dict(row)
+                        value["cancel_requested"] = bool(value["cancel_requested"])
+                        result[row["id"]] = value
+                    else:
+                        result[row["id"]] = self._job_from_row(row)
+        return result
 
     def get_by_key(self, job_key: str) -> dict[str, Any] | None:
         with self.database.connect() as conn:
@@ -220,9 +255,14 @@ class PersistentExecutionQueue:
                     node_ready = bool(
                         node and node["status"] == "ready" and str(node["expires_at"]) >= now
                     )
-                    if node_ready:
+                    owner_changed = False
+                    if row["target_platform"] == "android":
+                        serial = str(row["target_id"]).removeprefix("android:")
+                        device = conn.execute("SELECT owner_node_id FROM devices WHERE id = ?", (serial,)).fetchone()
+                        owner_changed = device is None or device["owner_node_id"] != assigned
+                    if node_ready and not owner_changed:
                         continue
-                    if policy != "auto_unique":
+                    if not owner_changed and policy != "auto_unique":
                         conn.execute(
                             """
                             UPDATE execution_jobs SET scheduler_reason = ?, updated_at = ?
@@ -445,7 +485,7 @@ class PersistentExecutionQueue:
                     """,
                     (now, now, job_id),
                 )
-            elif row["status"] == "running":
+            elif row["status"] in {"dispatch_pending", "running", "recovering"}:
                 conn.execute(
                     "UPDATE execution_jobs SET cancel_requested = 1, updated_at = ? WHERE id = ?",
                     (now, job_id),
@@ -527,16 +567,63 @@ class PersistentExecutionQueue:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    @retry_mysql_deadlock
     def claim(
         self,
         worker_id: str,
         kinds: set[str] | None = None,
         *,
         node_id: str | None = None,
+        job_id: str | None = None,
+        reserve_only: bool = False,
     ) -> dict[str, Any] | None:
         now = self._now()
         lease_expires = self._after(self.lease_seconds)
         with self.database.connect() as conn:
+            if reserve_only:
+                if not node_id:
+                    raise ValueError("Scheduler reservations require an execution node")
+                if conn.dialect == "sqlite":
+                    conn.execute("UPDATE worker_nodes SET id = id WHERE id = ?", (node_id,))
+                node_lock = " FOR UPDATE" if conn.dialect == "mysql" else ""
+                node = conn.execute(f"SELECT * FROM worker_nodes WHERE id = ?{node_lock}", (node_id,)).fetchone()
+                if node is None or node["status"] != "ready" or str(node["expires_at"]) < now:
+                    return None
+                caps = json.loads(node["capabilities"] or "{}")
+                coordinators = set(caps.get("coordinator_kinds", []))
+                executors = set(caps.get("execution_kinds", []))
+                coordinator_marks = ",".join("?" for _ in coordinators)
+                coordinator_count_sql = (f"COALESCE(SUM(CASE WHEN kind IN ({coordinator_marks}) THEN 1 ELSE 0 END),0)"
+                                         if coordinators else "0")
+                # Count execution and coordinator occupancy in one scalar query;
+                # never copy every active task kind just to count it in Python.
+                occupied_slots = conn.execute(
+                    f"SELECT COUNT(*) AS n, {coordinator_count_sql} AS coordinator_n FROM execution_jobs "
+                    "WHERE assigned_node_id = ? AND status IN ('dispatch_pending', 'running', 'recovering')",
+                    (*sorted(coordinators), node_id),
+                ).fetchone()
+                if int(occupied_slots["n"]) >= int(node["max_concurrency"]):
+                    return None
+                if (caps.get("lease_service") or {}).get("healthy") is False:
+                    return None
+                # Admission only: active jobs retain their leases and cleanup
+                # capacity. This decision uses the locked current node row,
+                # never the scheduler's cached candidate capabilities.
+                if (caps.get("performance_delivery") or {}).get("pause_new_tasks") is True:
+                    kinds = coordinators if kinds is None else kinds & coordinators
+                    if not kinds:
+                        return None
+                if coordinators:
+                    coordinator_count = int(occupied_slots["coordinator_n"])
+                    coordinator_slots = min(int(caps.get("coordinator_slots", 1)), max(1, int(node["max_concurrency"]) - 1))
+                    allowed = set()
+                    if coordinator_count < coordinator_slots:
+                        allowed.update(coordinators)
+                    if int(occupied_slots["n"]) - coordinator_count < int(node["max_concurrency"]) - coordinator_slots:
+                        allowed.update(executors)
+                    kinds = allowed if kinds is None else kinds & allowed
+                    if not kinds:
+                        return None
             self._recover_expired_if_due(conn, now)
             clauses = [
                 "j.status = 'queued'",
@@ -577,6 +664,20 @@ class PersistentExecutionQueue:
                 )""",
             ]
             params: list[Any] = [now]
+            from app.services.device_health import health_guard_sql
+            clauses.append(f"""NOT EXISTS (
+                SELECT 1 FROM execution_job_resources AS monitored_resource
+                JOIN devices AS monitored_device ON monitored_device.id = SUBSTR(monitored_resource.target_id, 9)
+                WHERE monitored_resource.job_id = j.id AND monitored_resource.target_id LIKE 'android:%'
+                  AND NOT ({health_guard_sql('monitored_device')}))""")
+            params.extend([now, now])
+            if not reserve_only:
+                clauses.append("j.dispatch_mode = 'poll'")
+            if job_id is not None:
+                # Broker delivery narrows lookup to a primary key. All kind,
+                # node, cancellation, device-health and resource guards remain.
+                clauses.append("j.id = ?")
+                params.append(job_id)
             if kinds:
                 placeholders = ", ".join("?" for _ in kinds)
                 clauses.append(f"j.kind IN ({placeholders})")
@@ -600,6 +701,14 @@ class PersistentExecutionQueue:
                     ))"""
                 )
                 params.append(node_id)
+                if reserve_only:
+                    clauses.append("""NOT EXISTS (
+                        SELECT 1 FROM execution_job_resources AS ownership_resource
+                        LEFT JOIN devices AS owned_device ON owned_device.id = SUBSTR(ownership_resource.target_id, 9)
+                        WHERE ownership_resource.job_id = j.id AND ownership_resource.target_id LIKE 'android:%'
+                          AND (owned_device.id IS NULL OR owned_device.owner_node_id <> ?)
+                    )""")
+                    params.append(node_id)
             lock = " FOR UPDATE SKIP LOCKED" if conn.dialect == "mysql" else ""
             aging_5m = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
             aging_15m = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
@@ -657,8 +766,11 @@ class PersistentExecutionQueue:
                             (required_id, row["id"], worker_id, now, lease_expires, now),
                         )
                 except IntegrityError:
+                    # A stale candidate can already be owned by another worker.
+                    # Release only this attempt's partial multi-resource claims.
                     conn.execute(
-                        "DELETE FROM execution_resource_claims WHERE job_id = ?", (row["id"],)
+                        "DELETE FROM execution_resource_claims WHERE job_id = ? AND worker_id = ?",
+                        (row["id"], worker_id),
                     )
                     continue
                 assignment_sql = (
@@ -682,11 +794,45 @@ class PersistentExecutionQueue:
                     update_params,
                 )
                 if updated.rowcount == 1:
+                    if reserve_only:
+                        android_resources = [resource for resource in resources if resource.startswith("android:")]
+                        if len(android_resources) > 1:
+                            conn.execute("UPDATE execution_jobs SET status = 'failed', error = 'Split multi-Android execution into per-device child jobs', finished_at = ? WHERE id = ?", (now, row["id"]))
+                            conn.execute("DELETE FROM execution_resource_claims WHERE job_id = ?", (row["id"],))
+                            return None
+                        conn.execute(
+                            """UPDATE execution_jobs SET status = 'dispatch_pending', dispatch_mode = 'scheduler',
+                               assignment_version = fencing_token, attempt = attempt - 1,
+                               dispatch_deadline = ?, started_at = NULL, execution_receipt = '{}' WHERE id = ?""",
+                            (lease_expires, row["id"]),
+                        )
+                        version = int(row["fencing_token"]) + 1
+                        resource_tokens = {}
+                        for resource in sorted(resources):
+                            conn.execute(
+                                "INSERT INTO execution_resource_epochs (target_id, token) VALUES (?, 1) ON CONFLICT(target_id) DO UPDATE SET token=execution_resource_epochs.token + 1",
+                                (resource,),
+                            )
+                            epoch = conn.execute("SELECT token FROM execution_resource_epochs WHERE target_id = ?", (resource,)).fetchone()
+                            resource_tokens[resource] = int(epoch["token"])
+                        message = {"job_id": str(row["id"]), "assignment_version": version,
+                                   "node_id": node_id, "resource_tokens": resource_tokens}
+                        conn.execute(
+                            """INSERT INTO execution_dispatch_outbox
+                               (id, job_id, assignment_version, node_id, payload, status, attempt, lease_owner,
+                                lease_expires_at, next_attempt_at, created_at, published_at, error)
+                               VALUES (?, ?, ?, ?, ?, 'pending', 0, '', NULL, ?, ?, NULL, '')""",
+                            (str(uuid.uuid4()), row["id"], version, node_id, json.dumps(message), now, now),
+                        )
                     claimed = conn.execute("SELECT * FROM execution_jobs WHERE id = ?", (row["id"],)).fetchone()
                     return self._job_from_row(claimed)
-                conn.execute("DELETE FROM execution_resource_claims WHERE job_id = ?", (row["id"],))
+                conn.execute(
+                    "DELETE FROM execution_resource_claims WHERE job_id = ? AND worker_id = ?",
+                    (row["id"], worker_id),
+                )
         return None
 
+    @retry_mysql_deadlock
     def heartbeat(
         self, job_id: str, worker_id: str, fencing_token: int | None = None
     ) -> bool:
@@ -724,6 +870,58 @@ class PersistentExecutionQueue:
                 )
         return updated.rowcount == 1
 
+    def heartbeat_many(self, renewals, *, node_id: str, node_instance: str):
+        renewals = tuple(dict.fromkeys(renewals))
+        if len(renewals) > 128 or any(not isinstance(item, LeaseRenewal) for item in renewals):
+            raise ValueError("A lease batch requires at most 128 LeaseRenewal records")
+        if not renewals:
+            return set()
+        return self._heartbeat_many(renewals, node_id=node_id, node_instance=node_instance)
+
+    @retry_mysql_deadlock
+    def _heartbeat_many(self, renewals, *, node_id, node_instance):
+        with measure_stage("node_lease_batch"), self.database.connect() as conn:
+            if conn.dialect == "sqlite":
+                conn.execute("UPDATE worker_nodes SET id=id WHERE id=?", (node_id,))
+            lock = " FOR UPDATE" if conn.dialect == "mysql" else ""
+            node = conn.execute(f"SELECT status, expires_at, capabilities FROM worker_nodes WHERE id=?{lock}",
+                                (node_id,)).fetchone()
+            if node is None:
+                return set()
+            capabilities = json.loads(node["capabilities"] or "{}")
+            if not node_instance or capabilities.get("agent_instance") != node_instance:
+                return set()
+            ids = sorted({item.job_id for item in renewals})
+            placeholders = ",".join("?" for _ in ids)
+            rows = {row["id"]: row for row in conn.execute(f"""SELECT id, status, lease_owner,
+                fencing_token, assignment_version, assigned_node_id, lease_expires_at, cancel_requested, dispatch_mode
+                FROM execution_jobs WHERE id IN ({placeholders}) ORDER BY id{lock}""", ids).fetchall()}
+            # Capture time after all lock waits: an expired assignment cannot
+            # be revived using a timestamp taken before connection/lock waits.
+            now = self._now()
+            if node["status"] not in {"ready", "draining"} or str(node["expires_at"]) < now:
+                return set()
+            accepted = set()
+            for item in renewals:
+                row = rows.get(item.job_id)
+                if (row is not None and row["status"] == "running" and row["dispatch_mode"] == "scheduler"
+                        and row["assigned_node_id"] == node_id and row["lease_owner"] == item.worker_id
+                        and int(row["fencing_token"]) == item.fencing_token
+                        and int(row["assignment_version"]) == item.assignment_version
+                        and not row["cancel_requested"] and str(row["lease_expires_at"]) >= now):
+                    accepted.add(item)
+            if accepted:
+                accepted_ids = sorted({item.job_id for item in accepted})
+                marks = ",".join("?" for _ in accepted_ids)
+                expires = self._after(self.lease_seconds)
+                conn.execute(f"UPDATE execution_jobs SET heartbeat_at=?, lease_expires_at=?, updated_at=? WHERE id IN ({marks})",
+                             (now, expires, now, *accepted_ids))
+                for table in ("execution_resource_claims", "execution_resource_leases"):
+                    conn.execute(f"UPDATE {table} SET heartbeat_at=?, expires_at=? WHERE job_id IN ({marks})",
+                                 (now, expires, *accepted_ids))
+            return accepted
+
+    @retry_mysql_deadlock
     def complete(
         self,
         job_id: str,
@@ -739,11 +937,15 @@ class PersistentExecutionQueue:
             if fencing_token is not None:
                 select_params.append(int(fencing_token))
             row = conn.execute(
-                f"SELECT cancel_requested FROM execution_jobs WHERE id = ? AND lease_owner = ?{token_clause}",
+                f"SELECT cancel_requested, dispatch_mode FROM execution_jobs WHERE id = ? AND lease_owner = ?{token_clause}",
                 select_params,
             ).fetchone()
             if row is None:
                 raise RuntimeError(f"Execution job lease was lost: {job_id}")
+            if row["dispatch_mode"] == "scheduler":
+                dirty = conn.execute("SELECT device_id FROM execution_device_sessions WHERE job_id = ? AND cleaned = 0 LIMIT 1", (job_id,)).fetchone()
+                if dirty:
+                    raise RuntimeError("Device cleanup must be verified before releasing an allocation")
             status = "canceled" if row["cancel_requested"] else "passed"
             update_token_clause = " AND fencing_token = ?" if fencing_token is not None else ""
             update_params: list[Any] = [
@@ -767,7 +969,11 @@ class PersistentExecutionQueue:
             )
             conn.execute("DELETE FROM execution_resource_leases WHERE job_id = ?", (job_id,))
             conn.execute("DELETE FROM execution_resource_claims WHERE job_id = ?", (job_id,))
+            if row["dispatch_mode"] == "scheduler":
+                completed = conn.execute("SELECT * FROM execution_jobs WHERE id = ?", (job_id,)).fetchone()
+                reconcile_execution_result(conn, completed, status, now)
 
+    @retry_mysql_deadlock
     def fail(
         self,
         job_id: str,
@@ -786,13 +992,17 @@ class PersistentExecutionQueue:
                 select_params.append(int(fencing_token))
             row = conn.execute(
                 f"""
-                SELECT attempt, max_attempts, cancel_requested
+                SELECT attempt, max_attempts, cancel_requested, dispatch_mode
                 FROM execution_jobs WHERE id = ? AND lease_owner = ?{token_clause}
                 """,
                 select_params,
             ).fetchone()
             if row is None:
                 return
+            if row["dispatch_mode"] == "scheduler":
+                dirty = conn.execute("SELECT device_id FROM execution_device_sessions WHERE job_id = ? AND cleaned = 0 LIMIT 1", (job_id,)).fetchone()
+                if dirty:
+                    raise RuntimeError("Device cleanup must be verified before releasing an allocation")
             if row["cancel_requested"]:
                 status = "canceled"
             elif retryable and int(row["attempt"]) < int(row["max_attempts"]):
@@ -830,6 +1040,9 @@ class PersistentExecutionQueue:
             )
             conn.execute("DELETE FROM execution_resource_leases WHERE job_id = ?", (job_id,))
             conn.execute("DELETE FROM execution_resource_claims WHERE job_id = ?", (job_id,))
+            if row["dispatch_mode"] == "scheduler":
+                completed = conn.execute("SELECT * FROM execution_jobs WHERE id = ?", (job_id,)).fetchone()
+                reconcile_execution_result(conn, completed, status, now)
 
     def is_cancel_requested(self, job_id: str) -> bool:
         with self.database.connect() as conn:
@@ -839,6 +1052,7 @@ class PersistentExecutionQueue:
             ).fetchone()
         return bool(row and (row["cancel_requested"] or row["status"] == "canceled"))
 
+    @retry_mysql_deadlock
     def recover_expired(self) -> int:
         with self.database.connect() as conn:
             return self._recover_expired_in_transaction(conn, self._now())
@@ -849,7 +1063,7 @@ class PersistentExecutionQueue:
             f"""
             SELECT id, kind, attempt, max_attempts, cancel_requested
             FROM execution_jobs
-            WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?
+            WHERE status = 'running' AND dispatch_mode = 'poll' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?
             {lock}
             """,
             (now,),
@@ -895,8 +1109,22 @@ class PersistentExecutionQueue:
             recovered += 1
             conn.execute("DELETE FROM execution_resource_leases WHERE job_id = ?", (row["id"],))
             conn.execute("DELETE FROM execution_resource_claims WHERE job_id = ?", (row["id"],))
-        conn.execute("DELETE FROM execution_resource_leases WHERE expires_at < ?", (now,))
-        conn.execute("DELETE FROM execution_resource_claims WHERE expires_at < ?", (now,))
+        for table in ("execution_resource_leases", "execution_resource_claims"):
+            # An unindexed expiry DELETE locks live rows while scanning InnoDB's
+            # clustered index. Read candidates without locks, then delete only
+            # those primary keys, rechecking expiry after a concurrent heartbeat.
+            expired = conn.execute(
+                f"""SELECT target_id FROM {table} AS expired_resource WHERE expires_at < ?
+                    AND NOT EXISTS (SELECT 1 FROM execution_jobs AS protected_job
+                        WHERE protected_job.id = expired_resource.job_id AND protected_job.dispatch_mode = 'scheduler'
+                          AND protected_job.status IN ('dispatch_pending', 'running', 'recovering'))
+                    ORDER BY target_id""", (now,)
+            ).fetchall()
+            for resource in expired:
+                conn.execute(
+                    f"DELETE FROM {table} WHERE target_id = ? AND expires_at < ?",
+                    (resource["target_id"], now),
+                )
         return recovered
 
     def _recover_expired_if_due(self, conn: DatabaseConnection, now: str) -> None:
@@ -1111,10 +1339,13 @@ class ExecutionWorker:
             if not self.run_once():
                 self._stop_event.wait(self.poll_interval_seconds)
 
-    def run_once(self) -> bool:
+    def run_once(self, *, job_id: str | None = None) -> bool:
         if not self._handlers:
             return False
-        job = self.queue.claim(self.worker_id, set(self._handlers), node_id=self.node_id)
+        claim_options = {"node_id": self.node_id}
+        if job_id is not None:
+            claim_options["job_id"] = job_id
+        job = self.queue.claim(self.worker_id, set(self._handlers), **claim_options)
         if job is None:
             return False
         handler = self._handlers[job["kind"]]
@@ -1172,7 +1403,8 @@ class ExecutionWorker:
         interval = max(5.0, self.queue.lease_seconds / 3)
         while not stop_event.wait(interval):
             try:
-                renewed = self.queue.heartbeat(job_id, self.worker_id, fencing_token)
+                renewal = getattr(self, "lease_renewal", None) or self.queue.heartbeat
+                renewed = renewal(job_id, self.worker_id, fencing_token)
             except Exception:
                 lease_lost.set()
                 return

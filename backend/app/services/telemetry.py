@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import contextvars
+from contextlib import contextmanager
 import json
 import logging
 import os
 import sys
 import threading
+import time
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any, Mapping
@@ -48,6 +50,20 @@ class RuntimeMetrics:
                 if numeric <= boundary:
                     state["buckets"][index] += 1
 
+    def stage_summary(self) -> list[dict[str, Any]]:
+        """Bounded process-local pipeline stats for receipts, health and logs."""
+        with self._lock:
+            output = []
+            for (name, labels), state in sorted(self._histograms.items()):
+                if name != "lyra_pipeline_stage_seconds":
+                    continue
+                count = state["count"]
+                p95 = next((boundary for boundary, hits in zip(self.BUCKETS, state["buckets"])
+                            if hits >= count * .95), None)
+                output.append(dict(dict(labels), count=count, total_seconds=state["sum"],
+                                   mean_seconds=state["sum"] / count, p95_upper_bound_seconds=p95))
+            return output
+
     def render(self) -> str:
         with self._lock:
             counters = list(self._counters.items())
@@ -79,6 +95,21 @@ class RuntimeMetrics:
 
 
 runtime_metrics = RuntimeMetrics()
+
+
+@contextmanager
+def measure_stage(stage: str):
+    """Fixed call-site stage names only; never use job/device IDs as labels."""
+    began = time.perf_counter()
+    outcome = "ok"
+    try:
+        yield
+    except Exception:
+        outcome = "error"
+        raise
+    finally:
+        runtime_metrics.observe("lyra_pipeline_stage_seconds", time.perf_counter() - began,
+                                stage=stage, outcome=outcome)
 
 
 class JsonLogFormatter(logging.Formatter):

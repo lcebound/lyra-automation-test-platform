@@ -415,10 +415,60 @@ performance_ingest_batches = Table(
     Column("platform", String(64), nullable=False),
     Column("batch_time_us", String(32), nullable=False),
     _timestamp("received_at"),
-    Column("payload", Text, nullable=False),
+    Column("payload", _large_json_text(), nullable=False),
     UniqueConstraint("session_id", "device_id", "batch_time_us", name="uq_perf_ingest_batch"),
 )
 Index("idx_perf_ingest_session", performance_ingest_batches.c.session_id)
+
+performance_worker_batches = Table(
+    "performance_worker_batches", metadata,
+    Column("stream_id", String(255), primary_key=True),
+    Column("sequence", Integer, primary_key=True),
+    Column("session_id", String(255), nullable=False),
+    Column("job_id", String(255), nullable=False),
+    Column("node_id", String(255), nullable=False),
+    Column("device_id", String(255), nullable=False),
+    Column("is_final", Integer, nullable=False, server_default="0"),
+    Column("sample_count", Integer, nullable=False, server_default="0"),
+    Column("expected_batches", Integer, nullable=True),
+    _timestamp("received_at"),
+    Column("payload", _large_json_text(), nullable=False),
+)
+Index("idx_perf_worker_session", performance_worker_batches.c.session_id)
+Index("idx_perf_worker_delivery", performance_worker_batches.c.session_id,
+      performance_worker_batches.c.stream_id, performance_worker_batches.c.is_final,
+      performance_worker_batches.c.sequence, performance_worker_batches.c.sample_count,
+      performance_worker_batches.c.expected_batches)
+Index("idx_perf_worker_recent", performance_worker_batches.c.session_id, performance_worker_batches.c.received_at)
+Index("idx_perf_worker_page", performance_worker_batches.c.session_id, performance_worker_batches.c.received_at,
+      performance_worker_batches.c.stream_id, performance_worker_batches.c.sequence)
+
+performance_worker_streams = Table(
+    "performance_worker_streams", metadata,
+    Column("stream_id", String(255), primary_key=True),
+    Column("session_id", String(255), nullable=False),
+    Column("persisted_batches", BigInteger, nullable=False, server_default="0"),
+    Column("persisted_samples", BigInteger, nullable=False, server_default="0"),
+    Column("expected_batches", Integer, nullable=True),
+    Column("has_final", Integer, nullable=False, server_default="0"),
+    Column("first_sequence", Integer, nullable=True),
+    Column("last_sequence", Integer, nullable=True),
+    Column("archived", Integer, nullable=False, server_default="0"),
+)
+Index("idx_perf_stream_session", performance_worker_streams.c.session_id)
+
+performance_worker_archives = Table(
+    "performance_worker_archives", metadata,
+    Column("stream_id", String(255), primary_key=True),
+    Column("session_id", String(255), nullable=False),
+    Column("manifest_path", String(2048), nullable=False),
+    Column("sha256", String(64), nullable=False),
+    Column("expected_batches", BigInteger, nullable=False),
+    Column("deleted_batches", BigInteger, nullable=False, server_default="0"),
+    Column("cleanup_complete", Integer, nullable=False, server_default="0"),
+    _timestamp("archived_at"),
+)
+Index("idx_perf_archive_session", performance_worker_archives.c.session_id)
 
 performance_fault_plans = Table(
     "performance_fault_plans",
@@ -547,6 +597,25 @@ devices = Table(
 )
 Index("idx_devices_owner_state", devices.c.owner_node_id, devices.c.state, devices.c.schedulable)
 
+# Observations are separate from operator maintenance/quarantine decisions.
+device_monitor_nodes = Table(
+    "device_monitor_nodes", metadata,
+    Column("node_id", String(255), primary_key=True),
+    Column("instance_id", String(64), nullable=False),
+    Column("sequence", Integer, nullable=False, server_default=text("0")),
+    _timestamp("heartbeat_at"), _timestamp("expires_at"),
+)
+device_health_samples = Table(
+    "device_health_samples", metadata,
+    Column("device_id", String(255), primary_key=True),
+    Column("node_id", String(255), nullable=False),
+    Column("instance_id", String(64), nullable=False),
+    Column("status", String(32), nullable=False),
+    Column("payload", Text, nullable=False),
+    _timestamp("received_at"), _timestamp("expires_at"),
+)
+Index("idx_device_health_node", device_health_samples.c.node_id)
+
 worker_nodes = Table(
     "worker_nodes",
     metadata,
@@ -558,6 +627,7 @@ worker_nodes = Table(
     Column("status", String(64), nullable=False),
     Column("max_concurrency", Integer, nullable=False, server_default=text("1")),
     Column("active_jobs", Integer, nullable=False, server_default=text("0")),
+    Column("device_monitor_required", Integer, nullable=False, server_default=text("0")),
     _timestamp("started_at"),
     _timestamp("heartbeat_at"),
     _timestamp("expires_at"),
@@ -717,6 +787,10 @@ execution_jobs = Table(
     Column("lease_owner", String(255), nullable=False, server_default=text("''")),
     Column("assigned_node_id", String(255), nullable=False, server_default=text("''")),
     Column("fencing_token", Integer, nullable=False, server_default=text("0")),
+    Column("assignment_version", Integer, nullable=False, server_default=text("0")),
+    Column("dispatch_mode", String(32), nullable=False, server_default=text("'poll'")),
+    _timestamp("dispatch_deadline", nullable=True),
+    Column("execution_receipt", Text, nullable=False, server_default=text("('{}')")),
     _timestamp("available_at", nullable=True),
     _timestamp("lease_expires_at", nullable=True),
     _timestamp("heartbeat_at", nullable=True),
@@ -779,6 +853,48 @@ execution_resource_claims = Table(
     _timestamp("heartbeat_at"),
 )
 Index("idx_execution_resource_claims_job", execution_resource_claims.c.job_id)
+
+execution_resource_epochs = Table(
+    "execution_resource_epochs", metadata,
+    Column("target_id", String(512), primary_key=True),
+    Column("token", Integer, nullable=False, server_default=text("0")),
+)
+
+execution_dispatch_outbox = Table(
+    "execution_dispatch_outbox", metadata, _id(),
+    Column("job_id", String(255), ForeignKey("execution_jobs.id"), nullable=False),
+    Column("assignment_version", Integer, nullable=False),
+    Column("node_id", String(255), nullable=False),
+    Column("payload", Text, nullable=False),
+    Column("status", String(32), nullable=False, server_default=text("'pending'")),
+    Column("attempt", Integer, nullable=False, server_default=text("0")),
+    Column("lease_owner", String(255), nullable=False, server_default=text("''")),
+    _timestamp("lease_expires_at", nullable=True),
+    _timestamp("next_attempt_at"), _timestamp("created_at"), _timestamp("published_at", nullable=True),
+    Column("error", Text, nullable=False, server_default=text("('')")),
+    UniqueConstraint("job_id", "assignment_version", name="uq_execution_dispatch_assignment"),
+)
+Index("idx_execution_dispatch_pending", execution_dispatch_outbox.c.status, execution_dispatch_outbox.c.next_attempt_at)
+
+execution_device_sessions = Table(
+    "execution_device_sessions", metadata,
+    Column("job_id", String(255), ForeignKey("execution_jobs.id"), primary_key=True),
+    Column("device_id", String(255), primary_key=True),
+    Column("node_id", String(255), nullable=False),
+    Column("assignment_version", Integer, nullable=False),
+    Column("resource_token", Integer, nullable=False),
+    Column("packages", Text, nullable=False, server_default=text("('[]')")),
+    Column("cleaned", Integer, nullable=False, server_default=text("0")),
+)
+
+device_ownership_transfers = Table(
+    "device_ownership_transfers", metadata,
+    Column("device_id", String(255), primary_key=True),
+    Column("source_node_id", String(255), nullable=False),
+    Column("destination_node_id", String(255), nullable=False),
+    Column("status", String(32), nullable=False),
+    _timestamp("created_at"), _timestamp("updated_at"),
+)
 
 load_test_scenarios = Table(
     "load_test_scenarios",

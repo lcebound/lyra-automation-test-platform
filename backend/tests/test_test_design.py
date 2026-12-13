@@ -331,16 +331,19 @@ class TestDesignTests(unittest.TestCase):
         self.assertEqual(terminal["result"]["llm_usage"]["limit"], 12000)
         self.assertTrue(any(item["status"] == "validated" for item in terminal["checkpoints"]))
 
-    def test_atomic_requirement_skips_model_block_and_unit_planners(self):
+    def test_atomic_requirement_uses_model_block_and_unit_planners(self):
+        calls = []
         class AtomicGateway(FixtureGateway):
             def review_requirement(self, **kwargs):
                 return {"facts": [{"text": kwargs["content"], "source_span": {"start_line": 1, "end_line": 1}}], "questions": []}
 
             def build_blocks(self, **kwargs):
-                raise AssertionError("atomic BLOCK should be deterministic")
+                calls.append("blocks")
+                return OverQuestioningGateway().build_blocks(**kwargs)
 
             def build_units(self, **kwargs):
-                raise AssertionError("atomic Unit should be deterministic")
+                calls.append("units")
+                return OverQuestioningGateway().build_units(**kwargs)
 
         service = DesignOrchestrator(
             database=self.database, agent_orchestrator=self.agent,
@@ -355,7 +358,52 @@ class TestDesignTests(unittest.TestCase):
         self.assertEqual(len(service.cases(job.id)), 1)
         for step in ("blocks", "units"):
             checkpoint = next(item for item in terminal["checkpoints"] if item["step_name"] == step)
-            self.assertEqual(checkpoint["payload"]["planning_mode"], "deterministic_atomic")
+            self.assertEqual(checkpoint["payload"]["planning_mode"], "model")
+        self.assertEqual(calls, ["blocks", "units"])
+        self.assertEqual(terminal["result"]["interpretation_mode"], "model_first_domain_v2")
+
+    def test_model_reads_negation_and_paraphrase_without_the_legacy_parser(self):
+        seen = []
+        class SourceGateway(OverQuestioningGateway):
+            def review_requirement(self, **kwargs):
+                seen.append(("review", kwargs["content"]))
+                self_test.assertNotIn("semantic_requirement", kwargs)
+                return {"facts": [{"text": kwargs["content"], "source_span": {"start_line": 1, "end_line": 1}}], "questions": []}
+
+            def build_blocks(self, **kwargs):
+                seen.append(("blocks", kwargs["content"]))
+                return {"blocks": [{"type": "RULE", "title": "验证产品规则", "start_line": 1, "end_line": 1, "fact_ids": ["RF-001"]}]}
+
+            def generate_cases(self, **kwargs):
+                self_test.assertNotIn("semantic_requirement", kwargs)
+                batch = super().generate_cases(**kwargs)
+                # A controlled writer result tests routing/validation, not LLM quality.
+                batch["cases"][0]["steps"][0]["action"] = "尝试开火"
+                batch["cases"][0]["oracles"][0].update(subject="生成子弹", operator="equals", expected=False)
+                return batch
+
+        self_test = self
+        for content in ("空弹时不能开火", "射击以后，弹匣里的子弹会变少", "人物腾空五回，再压低身形"):
+            with self.subTest(content=content):
+                compiler = SimpleNamespace(compile=lambda _: self.fail("legacy parser must not run"))
+                service = DesignOrchestrator(database=self.database, agent_orchestrator=self.agent,
+                                             llm_gateway=SourceGateway(), knowledge_service=StaticKnowledgeService(),
+                                             semantic_compiler=compiler)
+                job = service.create_job(DesignJobCreate(title="model first", content=content, llm={"provider": "fixture"}))
+                terminal = self._wait(job.id, service=service)
+                self.assertEqual(terminal["status"], "WAITING_CASE_REVIEW", terminal)
+                self.assertEqual(terminal["result"]["semantic_requirement"]["forbidden_behaviors"], [])
+                case_value = service.cases(job.id)[0]["case"]
+                self.assertEqual(case_value["forbidden_behaviors"], [])
+                # Editing must not resurrect a persisted, incorrect legacy label either.
+                service.store.update_job(job.id, result={**terminal["result"], "semantic_requirement": {
+                    "forbidden_behaviors": ["不能开火"], "ordered_actions": [], "derived_oracles": []}})
+                updated = service.update_case(case_value["case_id"], DesignCaseUpdate(
+                    case=GameTestCase.model_validate(case_value), reason="验证旧解析标签不会限制编辑"))
+                self.assertEqual(updated["case"]["forbidden_behaviors"], [])
+                service.close()
+                self.assertIn(("review", content), seen)
+                self.assertIn(("blocks", content), seen)
 
     def test_reviewer_repairs_one_case_then_reviews_saved_version(self):
         class RepairGateway(FixtureGateway):
@@ -1174,11 +1222,8 @@ class TestDesignTests(unittest.TestCase):
         dispositions = {
             item["disposition"] for item in terminal["result"]["requirement_review"]["resolutions"]
         }
-        self.assertEqual(dispositions, {"AUTO_RESOLVED_DERIVED"})
-        self.assertEqual(
-            terminal["result"]["semantic_requirement"]["derived_oracles"][0]["operator"],
-            "less_than_baseline",
-        )
+        self.assertEqual(dispositions, {"AUTO_RESOLVED_REFERENCE", "NON_BLOCKING_ASSUMPTION"})
+        self.assertEqual(terminal["result"]["semantic_requirement"]["derived_oracles"], [])
 
     def test_lyra_import_normalization_keeps_design_trace(self):
         agent = LyraAgentOrchestrator.__new__(LyraAgentOrchestrator)

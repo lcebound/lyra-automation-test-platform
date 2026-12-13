@@ -13,11 +13,11 @@ from app.services.test_design.schemas import (
 def simple_requirement_plan(
     content: str, review: RequirementReview, semantic: SemanticRequirement
 ) -> tuple[BlockPlan, UnitPlan] | None:
-    """Use one BLOCK and Unit when a compact requirement needs no decomposition.
+    """Legacy/offline compact planner, no longer used by the design pipeline.
 
     The writer still has to supply test actions and assertions, and the normal
-    validators still check its output. Larger or unparsed requirements go through
-    the model planner; ordered actions stay explicit in the semantic contract.
+    validators can still check its output. Production planning always asks the
+    model to read the original requirement, including compact inputs.
     """
     lines = content.splitlines()
     if (

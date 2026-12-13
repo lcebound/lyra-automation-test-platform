@@ -24,6 +24,9 @@ def classify_execution_failure(execution: dict[str, Any]) -> FailureRoute:
     test = execution.get("test") if isinstance(execution.get("test"), dict) else {}
     text = json.dumps(execution, ensure_ascii=False, default=str)
     evidence = _messages(text)
+    if _contains(text, "EnvironmentPortConflict", "HttpListener unable to bind", "address already in use", "WSAEADDRINUSE"):
+        return FailureRoute("environment_port_conflict", "execution_environment", True,
+                            "运行进程的监听端口冲突；调整执行环境后重试，不能通过修改测试业务逻辑修复。", evidence)
     if build.get("passed") is False:
         if _contains(text, "include", "undeclared", "identifier", "signature", "cannot convert", "no member named"):
             return FailureRoute("api_or_compile_error", "code_generation", True, "API、类型、签名或 include 导致编译失败。", evidence)

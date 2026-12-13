@@ -31,6 +31,7 @@ class ExecutionWorkspace:
     manifest_path: Path | None = None
     baseline: dict[str, Any] | None = None
     disk_preflight: dict[str, Any] | None = None
+    source_snapshot: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -44,6 +45,7 @@ class ExecutionWorkspace:
             "manifest_path": str(self.manifest_path) if self.manifest_path else "",
             "baseline": self.baseline or {},
             "disk_preflight": self.disk_preflight or {},
+            "source_snapshot": self.source_snapshot or {},
         }
 
 
@@ -87,6 +89,9 @@ def prepare_execution_workspace(
         )
 
     try:
+        # Retrieval reads the current checkout, not HEAD. Preserve those exact
+        # existing inputs in isolation; this is not a generated business patch.
+        snapshot = _stage_source_snapshot(source_root, project_root)
         applied = apply_new_file_patch(patch_text, project_root)
         baseline = None
         if config.get("execution_reuse_editor_baseline"):
@@ -106,6 +111,7 @@ def prepare_execution_workspace(
             raise ExecutionWorkspaceError("project_path must be inside project_root for isolated execution.") from exc
         isolated_config["project_path"] = str(project_root / relative_project_path)
         isolated_config["execution_source_project_root"] = str(source_root)
+        isolated_config["execution_source_snapshot"] = snapshot
         if baseline:
             isolated_config["execution_editor_baseline"] = baseline
         workspace_config = root / "lyra_paths.json"
@@ -121,6 +127,7 @@ def prepare_execution_workspace(
             manifest_path=manifest_path,
             baseline=baseline,
             disk_preflight=disk_preflight,
+            source_snapshot=snapshot,
         )
         mark_execution_workspace(workspace, "prepared")
         return workspace
@@ -248,6 +255,68 @@ def _git_provenance(source_root: Path) -> dict[str, Any]:
         capture_output=True, text=True, check=True, timeout=30,
     ).stdout
     return {"source_revision": head, "source_tracked_files_dirty": bool(status.strip())}
+
+
+def _snapshot_paths(source_root: Path) -> list[str]:
+    def names(*args: str) -> list[str]:
+        result = subprocess.run(["git", "-C", str(source_root), *args], capture_output=True,
+                                check=True, timeout=60)
+        return [value.decode("utf-8") for value in result.stdout.split(b"\0") if value]
+
+    changed = names("diff", "HEAD", "--name-only", "-z", "--no-renames")
+    # Untracked source and configuration can be indexed and referenced by tracked
+    # code. Build outputs and unrelated local content are never copied wholesale.
+    inputs = {".h", ".hpp", ".cpp", ".c", ".cs", ".ini", ".uplugin", ".uproject"}
+    untracked = [name for name in names("ls-files", "--others", "--exclude-standard", "-z")
+                 if Path(name).suffix.lower() in inputs
+                 and Path(name).parts[0] in {"Source", "Plugins", "Config", "Platforms", "Restricted"}
+                 and not set(Path(name).parts) & {"Binaries", "Intermediate", "Saved"}]
+    return sorted(set(changed + untracked))
+
+
+def _stage_source_snapshot(source_root: Path, project_root: Path) -> dict[str, Any]:
+    provenance = _git_provenance(source_root)
+    if provenance["source_revision"] != _git_provenance(project_root)["source_revision"]:
+        raise ExecutionWorkspaceError("Source revision changed while creating the isolated worktree.")
+    names = _snapshot_paths(source_root)
+    entries = []
+    for name in names:
+        relative = Path(name)
+        source = source_root / relative
+        target = project_root / relative
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ExecutionWorkspaceError(f"Unsafe snapshot input: {name}")
+        if not target.resolve().is_relative_to(project_root):
+            raise ExecutionWorkspaceError(f"Unsafe snapshot destination: {name}")
+        if not source.exists():
+            if source.is_symlink():
+                raise ExecutionWorkspaceError(f"Dangling snapshot input: {name}")
+            target.unlink(missing_ok=True)
+            entries.append({"path": name, "deleted": True})
+            continue
+        if not source.is_file():
+            raise ExecutionWorkspaceError(f"Snapshot input is not a regular file: {name}")
+        resolved_source = str(source.resolve())
+        data = source.read_bytes()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        entries.append({"path": name, "resolved_source": resolved_source, "bytes": len(data),
+                        "sha256": hashlib.sha256(data).hexdigest()})
+    # Fail rather than silently mixing inputs if a concurrent edit occurs.
+    if provenance != _git_provenance(source_root) or names != _snapshot_paths(source_root):
+        raise ExecutionWorkspaceError("Source checkout changed while staging its snapshot; retry with stable inputs.")
+    for entry in entries:
+        source = source_root / entry["path"]
+        if entry.get("deleted"):
+            unchanged = not source.exists()
+        else:
+            unchanged = (source.is_file() and str(source.resolve()) == entry["resolved_source"]
+                         and hashlib.sha256(source.read_bytes()).hexdigest() == entry["sha256"])
+        if not unchanged:
+            raise ExecutionWorkspaceError(f"Source input changed while staging snapshot: {entry['path']}")
+    digest = hashlib.sha256(json.dumps(entries, sort_keys=True).encode("utf-8")).hexdigest()
+    return {**provenance, "policy": "head_plus_current_tracked_and_untracked_source_inputs",
+            "files": entries, "digest": digest}
 
 
 def _remove_worktree(source_root: Path, project_root: Path) -> None:

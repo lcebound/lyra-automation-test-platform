@@ -25,6 +25,39 @@ from app import main as main_module  # noqa: E402
 
 
 class MainApiTests(unittest.TestCase):
+    def test_audit_write_does_not_block_event_loop_and_is_awaited(self):
+        import asyncio
+        import threading
+        from starlette.requests import Request
+        from starlette.responses import Response
+        started, release, persisted = threading.Event(), threading.Event(), threading.Event()
+        def audit(*args):
+            started.set()
+            if not release.wait(3):
+                return False
+            persisted.set()
+            return True
+        async def scenario():
+            request = Request({"type":"http", "method":"POST", "path":"/api/perf/batch",
+                "headers":[(b"x-lyra-token",b"audit-test")], "scheme":"http", "query_string":b"",
+                "server":("127.0.0.1",80), "client":("127.0.0.1",1234)})
+            async def next_handler(_):
+                return Response(status_code=202)
+            task = asyncio.create_task(main_module.require_api_token(request, next_handler))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                self.assertFalse(task.done(), "audit blocked the request loop instead of yielding")
+                self.assertFalse(persisted.is_set())
+            finally:
+                release.set()
+            response = await task
+            self.assertEqual(response.status_code,202)
+            self.assertTrue(persisted.is_set(), "response returned before audit persistence finished")
+        with patch.object(main_module,"api_token","audit-test"), patch.object(main_module,"admin_token","audit-test"), \
+             patch.object(main_module,"record_audit_event",side_effect=audit) as write:
+            asyncio.run(scenario())
+        write.assert_called_once()
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.client = TestClient(main_module.app)
@@ -254,6 +287,88 @@ class MainApiTests(unittest.TestCase):
         self.assertEqual(first.status_code, 202, first.text)
         self.assertFalse(first.json()["duplicate"])
         self.assertTrue(second.json()["duplicate"])
+
+    def test_mq_performance_accepts_durably_to_local_spool_and_returns_503_when_full(self):
+        from app.services.performance_delivery import PerformanceSpool
+        payload = dict(session_id="api-local-spool", platform="android", device_id="sample-device",
+                       batch_time_us=123, memory={}, frames=[dict(fps=60, frame_time_ms=16.67, timestamp_us=123)])
+        with tempfile.TemporaryDirectory() as directory:
+            spool = PerformanceSpool(Path(directory) / "node.db")
+            with patch.object(main_module, "performance_spool", spool):
+                response = self.client.post("/api/perf/batch", json=payload)
+                self.assertEqual(response.status_code, 202, response.text)
+                self.assertFalse(response.json()["persisted"])
+                self.assertEqual(response.json()["delivery"], "local_spool")
+                self.assertEqual(spool.status()["pending"], 1)
+                self.assertEqual(main_module.performance_ingest_store.samples_for_session(payload["session_id"]), [])
+            full = PerformanceSpool(Path(directory) / "full.db", max_bytes=1)
+            with patch.object(main_module, "performance_spool", full):
+                response = self.client.post("/api/perf/batch", json=payload)
+                self.assertEqual(response.status_code, 503, response.text)
+                self.assertEqual(full.status()["pending"], 0)
+
+    def test_worker_batch_cursor_endpoint_preserves_pages_and_reports_summary(self):
+        from app.services.performance import PerformanceCollector
+        from app.services.performance_mq import WorkerSamples
+        sample = PerformanceCollector().capture_demo_samples(1)[0]
+        session = "api-worker-pages"
+        main_module.performance_ingest_store.ingest_many([("worker_samples", WorkerSamples(
+            stream_id="api-page-stream", session_id=session, job_id="job", node_id="node", device_id="device",
+            sequence=index, samples=[] if index == 4 else [sample], is_final=index == 4,
+            expected_batches=3 if index == 4 else None)) for index in range(1, 5)])
+        url = f"/api/perf/sessions/{session}/worker-batches"
+        first = self.client.get(url, params=dict(limit=2))
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual([row["sequence"] for row in first.json()["batches"]], [4, 3])
+        second = self.client.get(url, params=dict(limit=2, cursor=first.json()["next_cursor"]))
+        self.assertEqual([row["sequence"] for row in second.json()["batches"]], [2, 1])
+        self.assertIsNone(second.json()["next_cursor"])
+        status = self.client.get(f"/api/perf/sessions/{session}/delivery")
+        self.assertTrue(status.json()["complete"])
+        self.assertEqual(status.json()["streams"][0]["persisted_batches"], 3)
+        self.assertEqual(self.client.get(url, params=dict(cursor="bad!")).status_code, 400)
+        self.assertEqual(self.client.get(url, params=dict(received_after="2026-11-08T00:00:00")).status_code, 400)
+
+    def test_performance_delivery_reports_configured_publisher_without_connecting(self):
+        from app.services.performance_delivery import SpoolPublisher
+        with patch.dict("os.environ", {"LYRA_PERFORMANCE_PUBLISH_WINDOW": "32"}):
+            publisher = SpoolPublisher(None, "unused", mode="async")
+        with patch.object(main_module, "performance_publisher", publisher):
+            response = self.client.get("/api/perf/delivery")
+        self.assertEqual(response.status_code, 200, response.text)
+        state = response.json()["publisher"]
+        self.assertEqual(state["mode"], "async")
+        self.assertEqual(state["window"], 32)
+        self.assertFalse(state["thread_alive"])
+        self.assertIsNone(state["transport"])
+
+    def test_performance_delivery_reports_each_consumer_health_without_starting_processes(self):
+        from app.services.performance_process import PerformanceConsumerGroup
+        group = PerformanceConsumerGroup(Path(tempfile.gettempdir()) / "lyra-consumer-api-test", 2)
+        with patch.object(group.children[0], "status", return_value=dict(
+                healthy=True, restarts=1, last_error="", pid=123)), \
+             patch.object(group.children[1], "status", return_value=dict(
+                healthy=False, restarts=2, last_error="stale", pid=124)), \
+             patch.object(main_module, "performance_consumer", group):
+            response = self.client.get("/api/perf/delivery")
+        self.assertEqual(response.status_code, 200, response.text)
+        state = response.json()["consumer"]
+        self.assertEqual(state["mode"], "process_group")
+        self.assertEqual(state["processes"], 2)
+        self.assertEqual(state["healthy_processes"], 1)
+        self.assertFalse(state["healthy"])
+        self.assertEqual(state["restarts"], 3)
+        self.assertEqual(state["last_error"], "stale")
+        self.assertEqual([child["pid"] for child in state["children"]], [123, 124])
+
+    def test_worker_archive_metadata_endpoint_reports_durable_archive_state(self):
+        metadata = dict(stream_id="stream", manifest_path="archive/manifest.json", sha256="a" * 64,
+            expected_batches=3, deleted_batches=3, cleanup_complete=1)
+        with patch.object(main_module.performance_ingest_store, "worker_archives", return_value=[metadata]) as read:
+            response = self.client.get("/api/perf/sessions/archived-session/archives")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), dict(session_id="archived-session", archives=[metadata]))
+        read.assert_called_once_with("archived-session")
 
     def test_editor_matrix_endpoint_expands_profiles_as_dry_runs(self) -> None:
         response = self.client.post(

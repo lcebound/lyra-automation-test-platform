@@ -163,6 +163,24 @@ def _has_api(node: dict[str, Any], evidence_by_id: dict[str, dict[str, Any]]) ->
 
 
 def _valid_setup(node: dict[str, Any], evidence_by_id: dict[str, dict[str, Any]]) -> bool:
+    if node.get("binding_kind") == "fixture":
+        import json
+        from LyraTestAgent.tools.fixture_library import load_fixture
+
+        for evidence_id in node.get("evidence_ids", []):
+            evidence = evidence_by_id.get(evidence_id, {})
+            if (evidence.get("kind") != "predefined_fixture" or evidence.get("level") != "template_defined"
+                    or evidence.get("requirement_id") != node.get("requirement_id")):
+                continue
+            try:
+                selection = json.loads(evidence.get("detail", ""))
+                load_fixture(selection)
+            except (ValueError, KeyError, TypeError):
+                continue
+            if (node.get("symbol") == selection["fixture_id"] and node.get("function") == selection["revision"]
+                    and node.get("requirement_id") in selection["covered_requirements"]):
+                return True
+        return False
     if str(node.get("binding_kind") or "api") == "no_op":
         return bool(str(node.get("no_op_reason") or "").strip()) and not str(node.get("function") or "").strip()
     return _has_api(node, evidence_by_id)

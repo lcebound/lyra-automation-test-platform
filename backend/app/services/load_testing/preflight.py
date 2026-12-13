@@ -19,6 +19,12 @@ STATE_FIELDS = [
     "player.weapon", "player.weapon_equipped", "player.ammo_available", "player.ammo",
 ]
 
+NATIVE_BOT_MARKER = "native_tree=/ShooterCore/Bot/BT/BT_Lyra_Shooter_Bot"
+
+
+def native_bot_started(event: dict[str, Any]) -> bool:
+    return event.get("event") == "load_bot_started" and NATIVE_BOT_MARKER in str(event.get("detail") or "")
+
 
 def joined_game(state: dict[str, Any], expected_map: str) -> bool:
     world, player = state.get("world") or {}, state.get("player") or {}
@@ -230,7 +236,9 @@ def run_single_bot_probe(
                         failure = next((event for event in events if event.get("event") == "load_bot_failed"), None)
                         if failure:
                             fail(f"单 Bot 自主战斗启动失败：{failure.get('detail') or failure.get('event')}")
-                        if any(event.get("event") == "load_bot_started" for event in events):
+                        if any(event.get("event") == "load_bot_started" and not native_bot_started(event) for event in events):
+                            fail("客户端仍使用旧自主战斗驱动，请安装原生行为树适配器并重新构建 BotClient。")
+                        if any(native_bot_started(event) for event in events):
                             passed(stage)
                             break
                         sleep(0.1)

@@ -474,6 +474,27 @@ class ChaosExecutionTests(unittest.TestCase):
         self.assertTrue(result["passed"])
         self.assertEqual(len(bridge.queries), 2)
 
+    def test_query_latency_measures_bridge_round_trip(self):
+        now = [0.0]
+
+        class SlowBridge(Bridge):
+            def query_state(self, *args, **kwargs):
+                now[0] += 0.048
+                return super().query_state(*args, **kwargs)
+
+        evaluator = ChaosAssertionEvaluator(SlowBridge(), clock=lambda: now[0])
+        assertion = ChaosAssertion(
+            assertion_id="responsiveness", phase="during_fault",
+            observer_role_id="windows_client", metric="observation.query_latency_ms",
+            operator="less_than_or_equal", expected=20,
+        )
+        result = evaluator._evaluate_with_deadline(
+            self.handle, assertion, "during_fault", self.artifacts, self.context, None
+        )
+        self.assertFalse(result["passed"])
+        self.assertAlmostEqual(result["actual"], 48)
+        self.assertEqual(result["valid_sample_count"], 1)
+
     def test_missing_metric_is_an_assertion_failure_with_evidence(self):
         evaluator = ChaosAssertionEvaluator(Bridge([{"player": {}}]))
         assertion = ChaosAssertion(

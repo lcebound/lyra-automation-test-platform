@@ -4,6 +4,7 @@ import threading
 import os
 import time
 import uuid
+import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, TypeVar
 
@@ -21,6 +22,7 @@ from app.services.test_design.block_service import content_digest, materialize_b
 from app.services.test_design.llm_gateway import TestDesignLlmGateway
 from app.services.test_design.llm_budget import TokenBudget
 from app.services.test_design.question_policy import RequirementQuestionPolicy
+from app.services.test_design.game_domain_service import GameDomainService, add_conflict_questions, bind_domain_evidence
 from app.services.test_design.schemas import (
     AutomationTaskCreate,
     BlockPlan,
@@ -28,6 +30,8 @@ from app.services.test_design.schemas import (
     ConfirmationAnswer,
     ConfirmationSubmit,
     GameTestCase,
+    GameScope,
+    GameRuleDocument,
     IntegrationLogicalUnit,
     LogicalUnit,
     RequirementFact,
@@ -42,11 +46,11 @@ from app.services.test_design.schemas import (
     ValidationReport,
 )
 from app.services.test_design.semantic_compiler import RequirementSemanticCompiler
-from app.services.test_design.simple_plan import simple_requirement_plan
 from app.services.test_design.store import TestDesignStore
 from app.services.test_design.test_knowledge_service import TestKnowledgeService
 from app.services.test_design.testspec_adapter import TestSpecAdapter
 from app.services.test_design.validators import (
+    validate_requirement_sources,
     build_coverage,
     validate_block_ranges,
     validate_blocks_against_content,
@@ -56,6 +60,7 @@ from app.services.test_design.validators import (
 
 
 T = TypeVar("T")
+MODEL_FIRST_MODE = "model_first_domain_v2"
 
 ACTIVE_STATES = {
     "NORMALIZING_REQUIREMENT",
@@ -82,6 +87,7 @@ class TestDesignOrchestrator:
         automation_router: AutomationRouter | None = None,
         semantic_compiler: RequirementSemanticCompiler | None = None,
         knowledge_service: TestKnowledgeService | None = None,
+        game_domain_service: GameDomainService | None = None,
         question_policy: RequirementQuestionPolicy | None = None,
         job_queue: Any | None = None,
     ) -> None:
@@ -90,8 +96,11 @@ class TestDesignOrchestrator:
         self.agent_orchestrator = agent_orchestrator
         self.llm = llm_gateway or TestDesignLlmGateway()
         self.router = automation_router or AutomationRouter()
+        # Constructor compatibility only. Interpretation belongs to the model;
+        # legacy parser results must never constrain generation/editing/repair.
         self.semantic_compiler = semantic_compiler or RequirementSemanticCompiler()
         self.knowledge_service = knowledge_service or TestKnowledgeService()
+        self.game_domain_service = game_domain_service or GameDomainService()
         self.question_policy = question_policy or RequirementQuestionPolicy()
         self.testspec_adapter = TestSpecAdapter()
         self.job_queue = job_queue
@@ -125,7 +134,11 @@ class TestDesignOrchestrator:
             policy=request.generation_policy,
         )
         self._token_budgets[job_id] = TokenBudget(request.generation_policy.token_budget)
-        self._update_job(job_id, result={"llm_profile": self._safe_llm_profile(request.llm)})
+        self._update_job(job_id, result={
+            "llm_profile": self._safe_llm_profile(request.llm),
+            "game_scope": request.game_scope.model_dump(),
+            "game_rule_documents": [item.model_dump() for item in request.game_rule_documents],
+        })
         self._dispatch(job_id, "initial")
         return self._required_job(job_id)
 
@@ -193,7 +206,7 @@ class TestDesignOrchestrator:
                 units = self.store.units(job_id)
                 failures = dict(job.result.get("unit_failures") or {})
                 retry_units = [unit for unit in units if unit.unit_id in failures]
-                semantic = SemanticRequirement.model_validate(job.result.get("semantic_requirement") or {})
+                semantic = SemanticRequirement()
                 knowledge = self._knowledge_for_job(job_id)
                 generated_new = False
                 if retry_units:
@@ -337,11 +350,9 @@ class TestDesignOrchestrator:
         unit = self._unit_for_case(current)
         blocks = self.store.blocks(self._job_id_for_case(case_id))
         knowledge = self._knowledge_for_job(self._job_id_for_case(case_id))
-        semantic = SemanticRequirement.model_validate(self._required_job(self._job_id_for_case(case_id)).result.get("semantic_requirement") or {})
-        required_forbidden = [item for item in semantic.forbidden_behaviors if any(item in block.text for block in self._blocks_for_unit(unit, blocks))]
         report = validate_cases(
             [request.case], unit, blocks, {item.evidence_id for item in knowledge.evidence},
-            required_forbidden, required_forbidden, semantic.ordered_actions,
+            game_domain=knowledge.game_domain,
         )
         if not report.valid:
             raise ValueError("用例校验失败：" + "；".join(report.errors))
@@ -459,9 +470,9 @@ class TestDesignOrchestrator:
                 if document is None:
                     raise RuntimeError("需求文档不存在。")
                 cached = job.result
-                if all(cached.get(key) for key in ("requirement_review", "semantic_requirement", "test_knowledge")):
+                if cached.get("interpretation_mode") == MODEL_FIRST_MODE and all(cached.get(key) for key in ("requirement_review", "semantic_requirement", "test_knowledge")):
                     review = RequirementReview.model_validate(cached["requirement_review"])
-                    semantic = SemanticRequirement.model_validate(cached["semantic_requirement"])
+                    semantic = SemanticRequirement()
                     knowledge = TestKnowledgeContext.model_validate(cached["test_knowledge"])
                     if not any(question.blocking for question in review.questions):
                         version = self.store.latest_requirement_version(job_id)
@@ -479,24 +490,30 @@ class TestDesignOrchestrator:
                             return
                 self._transition(job_id, "REQUIREMENT_REVIEWING", "正在提取需求事实并识别阻塞歧义。", 1)
                 content = str(document["normalized_content"])
-                semantic = self.semantic_compiler.compile(content)
+                semantic = SemanticRequirement()
                 knowledge = self.knowledge_service.retrieve(content)
+                knowledge.game_domain = self.game_domain_service.retrieve(
+                    content, GameScope.model_validate(job.result.get("game_scope") or {}),
+                    [GameRuleDocument.model_validate(item) for item in job.result.get("game_rule_documents", [])],
+                )
                 review = self._retry_stage(
                     job_id, "requirement_reviewer", job.generation_policy.max_attempts_per_stage,
                     lambda errors: self.llm.review_requirement(
                         content=content,
                         document_id=str(document["id"]),
-                        semantic_requirement=semantic,
                         test_knowledge=knowledge,
                         config=self._llm_config(job_id),
+                        validation_errors=errors,
                     ),
                     lambda raw: self._normalize_review(raw, str(document["id"]), content),
-                    lambda _: ValidationReport(valid=True),
+                    lambda value: validate_requirement_sources(value, content, knowledge.game_domain),
                 )
+                review = add_conflict_questions(review, knowledge.game_domain)
                 review = self.question_policy.resolve(review, semantic, knowledge)
                 result = dict(job.result)
                 result["requirement_review"] = review.model_dump()
                 result["semantic_requirement"] = semantic.model_dump()
+                result["interpretation_mode"] = MODEL_FIRST_MODE
                 result["test_knowledge"] = knowledge.model_dump()
                 result["llm_usage"] = self._usage_summary(job_id)
                 self.store.save_facts(str(document["id"]), "", review.facts)
@@ -507,6 +524,7 @@ class TestDesignOrchestrator:
                         "semantic_requirement": semantic.model_dump(),
                         "evidence": [item.model_dump() for item in knowledge.evidence],
                         "warnings": knowledge.warnings,
+                        "game_domain": knowledge.game_domain.model_dump(),
                     },
                 )
                 self._checkpoint(job_id, "requirement_review", review.model_dump())
@@ -570,10 +588,12 @@ class TestDesignOrchestrator:
                 review = review.model_copy(update={"facts": confirmed_facts, "questions": []})
                 self.store.save_facts(str(document["id"]), str(version["id"]), confirmed_facts)
                 self._checkpoint(job_id, "final_requirement", {"version_id": version["id"], "digest": version["content_digest"]})
-                semantic = self.semantic_compiler.compile(final_content)
-                knowledge = self.knowledge_service.retrieve(base)
+                semantic = SemanticRequirement()
+                # Keep the exact approved rule snapshot reviewed before confirmation.
+                knowledge = self._knowledge_for_job(job_id)
                 result = dict(self._required_job(job_id).result)
                 result["semantic_requirement"] = semantic.model_dump()
+                result["interpretation_mode"] = MODEL_FIRST_MODE
                 result["test_knowledge"] = knowledge.model_dump()
                 result["llm_usage"] = self._usage_summary(job_id)
                 self._update_job(job_id, result=result)
@@ -596,18 +616,20 @@ class TestDesignOrchestrator:
         content = str(version["content"])
         policy = job.generation_policy
         self._check_cancel(job_id)
-        simple_plan = simple_requirement_plan(content, review, semantic) if policy.input_mode != "full" else None
-        simple_planning_mode = "deterministic_compact" if semantic.ordered_actions else "deterministic_atomic"
 
         self._transition(job_id, "BUILDING_BLOCKS", "正在规划连续 BLOCK。", 3)
         stored_blocks = self.store.blocks(job_id)
-        can_reuse_blocks = bool(stored_blocks) and all(
+        current_block_plan = any(
+            item["step_name"] == "blocks" and item.get("payload", {}).get("interpretation_mode") == MODEL_FIRST_MODE
+            for item in self.store.checkpoints(job_id)
+        )
+        can_reuse_blocks = current_block_plan and bool(stored_blocks) and all(
             block.document_version_id == str(version["id"]) for block in stored_blocks
         ) and validate_blocks_against_content(stored_blocks, content).valid
         if can_reuse_blocks:
             blocks = stored_blocks
         else:
-            block_plan = simple_plan[0] if simple_plan else self._retry_stage(
+            block_plan = self._retry_stage(
                 job_id,
                 "block_builder",
                 policy.max_attempts_per_stage,
@@ -630,15 +652,18 @@ class TestDesignOrchestrator:
             self.store.replace_blocks(job_id, blocks)
         self._checkpoint(job_id, "blocks", {
             "blocks": [value.model_dump() for value in blocks], "validation": block_report.model_dump(),
-            "planning_mode": "reused" if can_reuse_blocks else simple_planning_mode if simple_plan else "model",
+            "planning_mode": "reused" if can_reuse_blocks else "model",
+            "interpretation_mode": MODEL_FIRST_MODE,
         })
 
         self._transition(job_id, "BUILDING_UNITS", "正在构建 LU 和 ILU。", 4)
-        unit_plan = simple_plan[1] if simple_plan else self._retry_stage(
+        unit_plan = self._retry_stage(
             job_id,
             "unit_architect",
             policy.max_attempts_per_stage,
-            lambda errors: self.llm.build_units(blocks=blocks, config=config, validation_errors=errors),
+            lambda errors: self.llm.build_units(
+                blocks=blocks, config=config, validation_errors=errors, test_knowledge=knowledge,
+            ),
             UnitPlan.model_validate,
             lambda plan: validate_unit_plan(plan, blocks),
         )
@@ -650,7 +675,7 @@ class TestDesignOrchestrator:
         self.store.replace_units(job_id, units, unit_report.model_dump())
         self._checkpoint(job_id, "units", {
             "plan": unit_plan.model_dump(), "validation": unit_report.model_dump(),
-            "planning_mode": simple_planning_mode if simple_plan else "model",
+            "planning_mode": "model", "interpretation_mode": MODEL_FIRST_MODE,
         })
 
         self._transition(
@@ -745,7 +770,6 @@ class TestDesignOrchestrator:
         def generate(unit: LogicalUnit | IntegrationLogicalUnit) -> tuple[str, list[GameTestCase], dict[str, Any]]:
             self._check_cancel(job_id)
             unit_blocks = self._blocks_for_unit(unit, blocks)
-            required_forbidden = [item for item in semantic.forbidden_behaviors if any(item in block.text for block in unit_blocks)]
             merged: list[GameTestCase] = []
             specialists = self._specialists(unit, unit_blocks, job.generation_policy)
             for specialist in specialists:
@@ -760,15 +784,16 @@ class TestDesignOrchestrator:
                         strategy=job.generation_policy.strategy,
                         specialist=specialist,
                         config=config,
-                        semantic_requirement=semantic,
                         test_knowledge=knowledge,
                         validation_errors=errors,
                     ),
-                    CaseBatch.model_validate,
+                    lambda raw: CaseBatch(cases=[
+                        bind_domain_evidence(case, knowledge.game_domain)
+                        for case in CaseBatch.model_validate(raw).cases
+                    ]),
                     lambda value: validate_cases(
                         value.cases, unit, unit_blocks, implementation_ids,
-                        required_forbidden, required_forbidden, semantic.ordered_actions,
-                        semantic.derived_oracles if len(specialists) == 1 else None,
+                        game_domain=knowledge.game_domain,
                     ),
                 )
                 merged.extend(batch.cases)
@@ -779,8 +804,7 @@ class TestDesignOrchestrator:
             ]
             report = validate_cases(
                 merged, unit, unit_blocks, implementation_ids,
-                required_forbidden, required_forbidden, semantic.ordered_actions,
-                semantic.derived_oracles,
+                game_domain=knowledge.game_domain,
             )
             if not report.valid:
                 raise ValueError(f"{unit.unit_id} 合并后校验失败：" + "；".join(report.errors))
@@ -845,6 +869,7 @@ class TestDesignOrchestrator:
         validate: Callable[[T], Any],
     ) -> T:
         errors: list[str] = []
+        rejected_candidate: dict[str, Any] | None = None
         job = self._required_job(job_id)
         current_version = self.store.latest_requirement_version(job_id) or {}
         version_id = str(job.result.get("requirement_version_id") or current_version.get("id") or "pending")
@@ -855,7 +880,12 @@ class TestDesignOrchestrator:
             attempt_number = previous_attempts + attempt
             key = f"{name}:{version_id}:{policy_digest}:schema2:{attempt_number}"
             try:
-                raw = invoke(errors)
+                feedback = list(errors)
+                if rejected_candidate is not None:
+                    feedback.append("上一版被拒绝的 JSON（请逐项修复错误，保留有效设计和事实，不要重新发明）："
+                                    + json.dumps(rejected_candidate, ensure_ascii=False))
+                raw = invoke(feedback)
+                rejected_candidate = raw
                 self._check_cancel(job_id)
                 value = parse(raw)
                 report = validate(value)
@@ -1210,11 +1240,13 @@ class TestDesignOrchestrator:
         coverage: dict[str, Any],
         knowledge: TestKnowledgeContext,
         config: dict[str, Any],
+        _repair_round: int = 1,
+        _previous_review: ReviewResult | None = None,
     ) -> tuple[ReviewResult, list[GameTestCase], list[dict[str, Any]]]:
-        review = ReviewResult.model_validate(self.llm.review_cases(
-            blocks=blocks, cases=cases, coverage=coverage, config=config,
+        review = _previous_review or ReviewResult.model_validate(self.llm.review_cases(
+            blocks=blocks, cases=cases, coverage=coverage, config=config, test_knowledge=knowledge,
         ))
-        self._validate_review(review, cases, blocks)
+        self._validate_review(review, cases, blocks, knowledge)
         repair = getattr(self.llm, "repair_case", None)
         if not callable(repair):
             return review, cases, []
@@ -1232,30 +1264,31 @@ class TestDesignOrchestrator:
             if unit is None:
                 continue
             unit_blocks = self._blocks_for_unit(unit, blocks)
-            semantic = SemanticRequirement.model_validate(self._required_job(job_id).result.get("semantic_requirement") or {})
-            required_forbidden = [
-                item for item in semantic.forbidden_behaviors
-                if any(item in block.text for block in unit_blocks)
-            ]
             record: dict[str, Any] = {
                 "case_id": case.case_id, "issue_ids": [item.issue_id for item in issues],
             }
             try:
-                raw = repair(
-                    case=case, issues=issues, blocks=unit_blocks,
-                    test_knowledge=knowledge, config=config,
+                def parse_repair(raw: dict[str, Any]) -> GameTestCase:
+                    candidate = bind_domain_evidence(GameTestCase.model_validate(raw["case"]), knowledge.game_domain)
+                    return candidate.model_copy(update={
+                        "case_id": case.case_id, "source_unit_id": case.source_unit_id,
+                        "target_platforms": case.target_platforms, "version": case.version,
+                        "review_status": "draft",
+                    })
+
+                candidate = self._retry_stage(
+                    job_id, f"case_contract_repair:{case.case_id}:{_repair_round}",
+                    self._required_job(job_id).generation_policy.max_attempts_per_stage,
+                    lambda errors: repair(case=case, issues=issues, blocks=unit_blocks,
+                                          test_knowledge=knowledge, config=config, validation_errors=errors),
+                    parse_repair,
+                    lambda value: validate_cases([value], unit, unit_blocks,
+                        {item.evidence_id for item in knowledge.evidence}, game_domain=knowledge.game_domain),
                 )
-                self._check_cancel(job_id)
-                candidate = GameTestCase.model_validate(raw["case"])
-                candidate = candidate.model_copy(update={
-                    "case_id": case.case_id, "source_unit_id": case.source_unit_id,
-                    "target_platforms": case.target_platforms, "version": case.version,
-                    "review_status": "draft",
-                })
                 report = validate_cases(
                     [candidate], unit, unit_blocks,
                     {item.evidence_id for item in knowledge.evidence},
-                    required_forbidden, required_forbidden, semantic.ordered_actions,
+                    game_domain=knowledge.game_domain,
                 )
                 if not report.valid:
                     raise ValueError("局部修复未通过校验：" + "；".join(report.errors))
@@ -1285,18 +1318,29 @@ class TestDesignOrchestrator:
             self._check_cancel(job_id)
             try:
                 rerun = ReviewResult.model_validate(self.llm.review_cases(
-                    blocks=blocks, cases=revised, coverage=coverage, config=config,
+                    blocks=blocks, cases=revised, coverage=coverage, config=config, test_knowledge=knowledge,
                 ))
-                self._validate_review(rerun, revised, blocks)
+                self._validate_review(rerun, revised, blocks, knowledge)
                 review = rerun
             except Exception as exc:
                 self._check_cancel(job_id)
                 repair_log.append({"status": "rereview_failed", "error": str(exc)})
                 self._checkpoint(job_id, "case_rereview_failed", {"error": str(exc)})
+        max_rounds = min(3, self._required_job(job_id).generation_policy.max_attempts_per_stage)
+        if (_repair_round < max_rounds and any(item.get("status") == "saved" for item in repair_log)
+                and any(blocks_implementation(issue) and issue.case_id for issue in review.issues)):
+            review, revised, following = self._review_and_repair(
+                job_id, revised, blocks, coverage, knowledge, config,
+                _repair_round=_repair_round + 1, _previous_review=review,
+            )
+            repair_log.extend(following)
         return review, revised, repair_log
 
     @staticmethod
-    def _validate_review(review: ReviewResult, cases: list[GameTestCase], blocks: list[Any]) -> None:
+    def _validate_review(
+        review: ReviewResult, cases: list[GameTestCase], blocks: list[Any],
+        knowledge: TestKnowledgeContext | None = None,
+    ) -> None:
         case_ids = {case.case_id for case in cases}
         block_ids = {block.block_id for block in blocks}
         for issue in review.issues:
@@ -1305,6 +1349,9 @@ class TestDesignOrchestrator:
             unknown = set(issue.evidence_refs) - block_ids
             if unknown:
                 raise ValueError("Reviewer 问题引用了不存在的 BLOCK：" + "、".join(sorted(unknown)))
+            allowed_rules = {item.evidence_id for item in knowledge.game_domain.rules} if knowledge else set()
+            if set(issue.domain_rule_refs) - allowed_rules:
+                raise ValueError("Reviewer 问题引用了不存在的领域规则。")
 
     @staticmethod
     def _normalize_review(raw: dict[str, Any], document_id: str, content: str) -> RequirementReview:
@@ -1317,6 +1364,7 @@ class TestDesignOrchestrator:
             fact = dict(item)
             fact["fact_id"] = f"RF-{index:03d}"
             fact["source_document_id"] = document_id
+            fact["source_type"] = "original"
             span = fact.get("source_span")
             if isinstance(span, dict) and (
                 int(span.get("start_line") or 0) < 1 or int(span.get("end_line") or 0) > line_count
@@ -1397,8 +1445,14 @@ class TestDesignOrchestrator:
         for case in cases:
             fingerprint = (
                 case.source_unit_id,
-                tuple(step.action.strip().lower() for step in case.steps),
-                tuple((oracle.subject, oracle.operator, str(oracle.expected)) for oracle in case.oracles),
+                case.case_type,
+                tuple(sorted(case.domain_rule_refs)),
+                tuple(item.text.strip().lower() for item in case.preconditions),
+                json.dumps(case.environment.model_dump(), sort_keys=True, ensure_ascii=False),
+                tuple((step.action.strip().lower(), step.repeat, tuple(step.expected)) for step in case.steps),
+                tuple((oracle.subject, oracle.operator, json.dumps(oracle.expected, sort_keys=True, ensure_ascii=False),
+                       oracle.checkpoint_after) for oracle in case.oracles),
+                tuple(sorted(case.forbidden_behaviors)),
                 tuple(sorted(ref.block_id for ref in case.requirement_refs)),
             )
             if fingerprint not in seen:

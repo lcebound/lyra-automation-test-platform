@@ -23,7 +23,7 @@ class HybridRetrievalTests(unittest.TestCase):
             source.parent.mkdir(parents=True)
             source.write_text(
                 'TEST_CLASS_WITH_FLAGS(FSample, "Project.CQTest.Sample", Flags) '
-                '{ TEST_METHOD(Jump) { Jump(); ASSERT_THAT(IsTrue(IsFalling())); } };',
+                "{ TEST_METHOD(Jump) { Jump(); ASSERT_THAT(IsTrue(IsFalling())); } };",
                 encoding="utf-8",
             )
             implementations = root / "indexes" / "implementations.jsonl"
@@ -39,6 +39,7 @@ class HybridRetrievalTests(unittest.TestCase):
             future = max(implementations.stat().st_mtime, methods.stat().st_mtime) + 5.0
             source.touch()
             import os
+
             os.utime(source, (future, future))
             third = ensure_cqtest_indexes_fresh(root, implementations, methods)
             methods_text = methods.read_text(encoding="utf-8")
@@ -133,8 +134,8 @@ bool FBasicStackTest::RunTest(const FString& Parameters)
             source.parent.mkdir(parents=True)
             source.write_text(
                 '#include "CQTest.h"\nTEST_CLASS_WITH_FLAGS(FSample, "Project.CQTest.Sample", Flags)\n'
-                '{ TEST_METHOD(JumpFive) { for (int I=0; I<5; ++I) { Jump(); ASSERT_THAT(IsTrue(IsFalling())); } }\n'
-                'TEST_METHOD(FireAmmo) { FireWeapon(); ASSERT_THAT(IsTrue(CurrentAmmo < StartAmmo)); } };',
+                "{ TEST_METHOD(JumpFive) { for (int I=0; I<5; ++I) { Jump(); ASSERT_THAT(IsTrue(IsFalling())); } }\n"
+                "TEST_METHOD(FireAmmo) { FireWeapon(); ASSERT_THAT(IsTrue(CurrentAmmo < StartAmmo)); } };",
                 encoding="utf-8",
             )
             methods = build_cqtest_method_index(root)
@@ -150,8 +151,8 @@ bool FBasicStackTest::RunTest(const FString& Parameters)
             source.write_text(
                 'ACTOR_ANIMATION_TEST(InputCrouchAnimationTest, "Project.CQTest.Actor")\n'
                 '{ InputCrouchAnimationTest() : ShooterTestsActorAnimationTest(TEXT("L_Basic")) {} '
-                'BEFORE_EACH() { PawnActions->ToggleCrouch(); } '
-                'TEST_METHOD(Crouched) { IsPlayerAnimationPlaying(); } };',
+                "BEFORE_EACH() { PawnActions->ToggleCrouch(); } "
+                "TEST_METHOD(Crouched) { IsPlayerAnimationPlaying(); } };",
                 encoding="utf-8",
             )
             methods = build_cqtest_method_index(root)
@@ -262,7 +263,7 @@ bool FBasicStackTest::RunTest(const FString& Parameters)
         covered = {semantic for entry in result for semantic in entry["retrieval"]["matched_semantics"]}
         self.assertEqual(covered, {"jump", "crouch"})
 
-    def test_unrequested_high_impact_action_is_not_used_as_incidental_reference(self) -> None:
+    def test_partial_reference_with_extra_actions_is_visible_but_requires_implementation_gate(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             platform = root / "platform.jsonl"
@@ -287,7 +288,10 @@ bool FBasicStackTest::RunTest(const FString& Parameters)
                 method_index_path=methods,
                 minimum_confidence=0.05,
             )
-        self.assertEqual([entry["platform_case_id"] for entry in result], ["pickup"])
+        self.assertEqual({entry["platform_case_id"] for entry in result}, {"pickup", "damage"})
+        damage = next(entry for entry in result if entry["platform_case_id"] == "damage")
+        self.assertIn("damage", damage["retrieval"]["unrequested_semantics"])
+        self.assertEqual(damage["retrieval"]["reuse_policy"], "partial_reference_requires_implementation_spec")
 
     def test_gameplay_tag_infrastructure_does_not_hide_matching_behavior(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

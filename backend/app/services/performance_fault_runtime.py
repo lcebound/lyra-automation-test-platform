@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import subprocess
+from app.services.device_access import subprocess
 import re
 import socket
 import time
@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.config import UnrealProjectConfig
-from app.runtime_network import configured_backend_port, replay_bridge_ws_url
+from app.runtime_network import configured_replay_bridge_port, replay_bridge_ws_url
 from app.services.adb import AdbService
 from app.services.execution_queue import ExecutionContext
 from app.services.replay_bridge import ReplayBridgeHub
@@ -31,7 +31,7 @@ class PerformanceFaultTargetRuntime:
         self.config = config
         self.adb = adb
         self.bridge = bridge
-        self.backend_port = configured_backend_port()
+        self.backend_port = configured_replay_bridge_port()
         self.replay_bridge_ws_url = replay_bridge_ws_url()
 
     def prepare(

@@ -116,6 +116,7 @@ class ChaosRunService:
         recording_adapter: ChaosRecordingAdapter | None = None,
         clock: Callable[[], float] = time.monotonic,
         wait_until: Callable[[float, ExecutionContext], None] | None = None,
+        recover_on_start: bool = True,
     ) -> None:
         self.database = database
         self.queue = queue
@@ -128,8 +129,9 @@ class ChaosRunService:
         self.clock = clock
         self.wait_until = wait_until or self._default_wait_until
         self.database.initialize_schema()
-        self.queue.recover_expired()
-        self._reconcile_recovery_records()
+        if recover_on_start:
+            self.queue.recover_expired()
+            self._reconcile_recovery_records()
 
     def generate_case(
         self, request: ChaosCaseGenerateRequest
@@ -627,7 +629,7 @@ class ChaosRunService:
             if row["status"] not in {"interrupted", "cleanup_failed"}:
                 raise ValueError("只有资源被隔离的运行可以确认清理")
             job = self.queue.get(row["job_id"])
-            if job and job["status"] in {"running", "queued"}:
+            if job and job["status"] in {"running", "queued", "dispatch_pending", "recovering"}:
                 raise ValueError("Worker 尚未结束，不能解除资源隔离")
             result = json.loads(row["result"] or "{}")
             result["cleanup_acknowledgement"] = {"note": note, "at": self._now(), "previous_status": row["status"]}
@@ -1541,3 +1543,18 @@ class ChaosRunService:
             connection.execute(
                 chaos_runs.update().where(chaos_runs.c.id == run_id).values(**fields)
             )
+        if fields.get("status") in self.TERMINAL_STATUSES or fields.get("finished_at"):
+            self._capture_agent_trigger(run_id)
+
+    def _capture_agent_trigger(self, run_id: str) -> None:
+        from app.services.integrations.store import IntegrationEventStore
+
+        store = IntegrationEventStore(self.database)
+        if not store.enabled:
+            return
+        run = self.get_run(run_id)
+        if run is None:
+            return
+        # Native completion precedes outbox capture; reconcile_terminal_results repairs a crash here.
+        with self.database.connect() as conn:
+            store.capture_chaos_result(conn, run)

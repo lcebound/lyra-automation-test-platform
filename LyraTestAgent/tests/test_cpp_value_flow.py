@@ -1,10 +1,19 @@
 from __future__ import annotations
 
 import unittest
-from LyraTestAgent.tools.cpp_value_flow import api_evidence
+from LyraTestAgent.tools.cpp_value_flow import api_evidence, expression_origin
 
 
 class CppValueFlowTests(unittest.TestCase):
+    def test_unrelated_helpers_are_not_traversed_for_a_literal_expression(self):
+        # The previous eager traversal expanded every unrelated helper's value
+        # graph recursively, even when none was called by the expression.
+        from unittest.mock import patch
+
+        helpers = {f"Unrelated{i}": "auto Value = Other(); return Value;" for i in range(40)}
+        with patch("LyraTestAgent.tools.cpp_value_flow.observed_expression", side_effect=AssertionError("unreachable helper")):
+            self.assertIsNone(expression_origin("true", "Execute", {}, helpers, set()))
+
     def evidence(self, before: str, assertion: str = 'ASSERT_THAT(IsTrue(Value));', checkpoint: str = 'ACT-1'):
         cpp = '''USensor* Sensor; TEST_METHOD(Check) {
         // LYRA_TRACE ACT-1 phase=act

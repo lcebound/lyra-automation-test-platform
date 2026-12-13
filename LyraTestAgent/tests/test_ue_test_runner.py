@@ -73,6 +73,7 @@ class UeTestRunnerTests(unittest.TestCase):
             ):
                 self.assertIn('-TestExit=Automation Test Queue Empty',response['command'])
                 self.assertIn('-nosound',response['command'])
+                self.assertIn('-ini:EditorPerProjectUserSettings:[/Script/ModelContextProtocolEngine.ModelContextProtocolSettings]:bAutoStartServer=False', response['command'])
                 self.assertFalse(any('; Quit' in argument for argument in response['command']))
 
     def test_isolated_workspace_keeps_discovery_and_run_logs_inside_run(self) -> None:
