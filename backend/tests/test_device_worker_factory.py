@@ -97,7 +97,11 @@ class DeviceWorkerFactoryTests(unittest.TestCase):
             service = worker._handlers["automation_run"].__self__
             self.assertEqual(service.runs, {})
             self.assertEqual(service.buildgraph_runs, {})
-            self.assertEqual(service.report_root, self.root / "artifacts" / "automation_reports")
+            # Windows TEMP can contain an 8.3 alias for the same user directory.
+            self.assertEqual(
+                service.report_root.resolve(),
+                (self.root / "artifacts" / "automation_reports").resolve(),
+            )
             run = AutomationRun(id="payload-run", suite_id="unit", suite_name="Unit", kind="gauntlet",
                 target_id="android_device", target_name="Android", device_id="demo-unit", report_path="",
                 command="", status="queued", created_at="2026-11-08T00:00:00+00:00")
